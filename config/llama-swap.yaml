@@ -1,0 +1,149 @@
+# llama-swap configuration — verified in production on 2026-12-09.
+#
+# Two profiles, one card:
+#
+#   qwen4-gsq-128k   4 slots x 131072 ctx, served by Strata v0.2.29 (strata-q4-lite 0.1.77)
+#                    preloaded at startup, ttl 0, 83.6 % of the expert bytes on the card,
+#                    957 tok/s prefill and 62.7 tok/s decode at a 4k shared prompt,
+#                    ~36.9 tok/s aggregate at concurrency 4, 938 MiB NVML free under load.
+#                    See benchmarks/results.md sections 7 and 11.
+#
+#   qwen4-gsq-1m     1 slot x 1048576 ctx, served by the llama.cpp qwen4exp fork,
+#                    -ub 16 --no-op-offload --moe-cache-mib 448, loads in ~52 s.
+#                    This is a long-context fallback, not a serving profile.
+#
+# The 128k profile is pinned resident by qwen4-keepalive.timer (user unit, every 5 min): it reads
+# /running and only when nothing is loaded sends a 1-token request, so a 1M request that expired
+# on ttl does not leave the serving profile cold.
+#
+# ---------------------------------------------------------------------------------
+# Paths: container view vs. host view
+# ---------------------------------------------------------------------------------
+# llama-swap runs in the `llama-swap` container (image `llama-swap-cuda124`) and every path below
+# is the path *inside* that container. Reference bind mounts:
+#
+#   host /srv/llm/llama-swap-config -> /config
+#   host /srv/llm/logs              -> /logs
+#   host /srv/llm/bin               -> /opt/llama
+#   host /models-cache              -> /models-cache
+#
+# `/models-cache` is the **local SSD**, never a network mount. Model weights and the PLE/engram
+# table must stay local: the PLE table is faulted in fine-grained random accesses during decode,
+# and reading it over a network filesystem turns every lookup into a round trip.
+#
+#   local SSD .../qwen4-strata/  -> /models-cache/qwen4-strata/   (Strata 128k)
+#   local SSD .../qwen4-gsq-rco/ -> /models-cache/qwen4-gsq-rco/  (llama.cpp 1M)
+#
+# The llama.cpp binary is the fork build `llama-cpp-qwen4-opt-sm86-znver4` (CUDA sm_86 +
+# AVX-512 Zen 4). Note the `-opt-` in the directory name; older sibling builds in /opt/llama
+# (`llama-cpp-qwen4-sm86-znver4`, `llama-cpp-custom-sm86-znver4`, `llama-cpp-p4c-*`) accept the
+# same flags but do not use the tuned kernels, so pointing LD_LIBRARY_PATH at the wrong one is a
+# silent-no-op failure mode.
+
+listen: :8080
+healthCheckTimeout: 600
+logLevel: info
+logToStdout: proxy,http
+
+# Metrics DB (optional; inside the container, so it lands in the host logs mount)
+store:
+  path: /logs/llama-swap-metrics.sqlite
+
+# One GPU, 12288 MiB total. The pool is what the capacity router may hand out; the two profiles
+# are mutually exclusive in practice (128k uses ~10.6 GB, 1M uses ~12.2 GB).
+routing:
+  router:
+    use: capacity
+    settings:
+      capacity:
+        pools:
+          gpu0: 12200
+
+hooks:
+  on_startup:
+    # The 4-slot 128k profile is the resident one: it answers the first request without paying a
+    # model load, and it is the profile the gateway routes by default.
+    preload: [qwen4-gsq-128k]
+
+models:
+
+  # ------------------------------------------------------------------ 128k, 4 slots, Strata
+  # Strata v0.2.29 wraps its own engine (`strata-q4-lite` 0.1.77) behind an OpenAI-compatible
+  # server on :8140. llama-swap proxies to it; it does not launch llama.cpp for this profile.
+  #
+  # Measured (benchmarks/results.md 6/7/8/11): prefill 957 tok/s at a 4k shared prompt and 952
+  # tok/s at a 15.9k prompt, decode 62.7 tok/s single-stream, 36.9 tok/s aggregate at concurrency
+  # 4, 44.9 tok/s aggregate on short requests, 4/4 requests. Tools work in both stream and
+  # non-stream modes, and multi-turn `tool` role messages round-trip correctly.
+  #
+  # The tuned engine flags live in the Strata run config, mirrored in this repo as
+  # config/strata-compact-128k.json:
+  #   --kv q4_0                 0.70 GiB of KV at 131072 instead of 1.00 GiB (k8v4)
+  #   --vision-reserve-mib 380  expert floor = 640 + 380 = 1020 MiB kept free of experts
+  # That yields 83.6 % of the expert bytes on the card (was 71.6 %) with 938 MiB NVML free under
+  # c=4 and at a 130592-token request, 0 OOM. Serving-contract gates: 7/7 PASS.
+  qwen4-gsq-128k:
+    # The name Strata reports upstream; clients ask for `qwen4-gsq-128k` and llama-swap rewrites
+    # it to this.
+    useModelName: qwen4-35b-a3b-compact
+    aliases:
+      - qwen4-128k
+      - qwen4-strata-128k
+      - qwen4-gsq-rco-128k
+    ttl: 0                      # resident: never evicted on a timer
+    evict_cost: 150             # highest cost => last to be evicted
+    capacities:
+      gpu0: 12000
+    disableKeepAlives: true
+    compat:
+      ignoreWebsockets: true
+    checkEndpoint: /health
+    env:
+      - HOME=/tmp
+      - STRATA_COMPONENTS_DIR=/opt/llama/strata-v0.2.29/components
+      - STRATA_ENGINE_BACKEND=cuda
+    cmd: >-
+      /opt/llama/strata-v0.2.29/control/bin/strata
+      serve
+      --profile /opt/llama/strata-v0.2.29/config/compact-128k.container.json
+      --engine strata
+      --host 127.0.0.1
+      --port 8140
+      --parallel 4
+    proxy: http://127.0.0.1:8140
+
+  # ------------------------------------------------------------- 1M, full context, llama.cpp
+  # The profile above cannot do 1M, so the long-context path stays on the llama.cpp fork. At 1M
+  # the q4_0 KV cache alone is ~9448 MiB, which is why this profile runs `-ub 16
+  # --no-op-offload`: the ~268 MiB that buys goes into --moe-cache-mib 448 instead of prefill
+  # throughput. Measured ~51.9 s to load (~52 s through the proxy) and ~65-99 MiB free.
+  qwen4-gsq-1m:
+    useModelName: qwen4-gsq-1m
+    aliases:
+      - qwen4-1m
+      - qwen4-gsq-rco
+      - qwen4-gsq
+      - qwen4-gsq-rco-1m
+    ttl: 300                    # not resident; evicts 5 min after the last request
+    evict_cost: 150
+    capacities:
+      gpu0: 12000
+    disableKeepAlives: true
+    compat:
+      ignoreWebsockets: true
+    env:
+      - LD_LIBRARY_PATH=/opt/llama/llama-cpp-qwen4-opt-sm86-znver4
+    cmd: >-
+      /opt/llama/llama-cpp-qwen4-opt-sm86-znver4/llama-server
+      -m /models-cache/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+      --ple /models-cache/qwen4-gsq-rco/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
+      --mmproj /models-cache/qwen4-gsq-rco/mmproj-Qwen4-35B-A3B-BF16.gguf
+      --no-mmproj-offload
+      -ot per_layer_token_embd=CPU -lm mmap -lzm on --cache-ram 0
+      -ngl 99 --n-cpu-moe 40 -c 1048576 -fa on --jinja -np 1
+      -ctk q4_0 -ctv q4_0 -b 2048 -ub 16 -t 7
+      --no-op-offload --moe-cache-mib 448
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+      --presence-penalty 0.0 --repeat-penalty 1.0
+      --metrics --alias qwen4-gsq-1m --host 127.0.0.1 --port 8128
+    proxy: http://127.0.0.1:8128

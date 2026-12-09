@@ -1,0 +1,13 @@
+[Unit]
+Description=Re-arm the resident qwen4-gsq-128k profile in llama-swap when it has been evicted
+Documentation=https://github.com/0xVirlx/qwen4-gsq-128k-rtx3060
+After=llama-swap.service
+
+[Service]
+Type=oneshot
+Environment=LLAMA_SWAP_URL=http://127.0.0.1:8080
+Environment=QWEN4_PROFILE=qwen4-gsq-128k
+Environment=QWEN4_TIMEOUT=180
+ExecStart=/usr/local/bin/qwen4-keepalive.sh
+Nice=10
+IOSchedulingClass=idle
