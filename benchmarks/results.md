@@ -798,3 +798,42 @@ Two files and a container restart, reversal identical:
 `llama-swap` stop-starting the engine after three crashes in ten minutes is what to expect while
 bisecting: it also means a boundary sweep must restart the container between probes, or every probe
 after the first three returns an instant 503 that looks like a fault and is not one.
+
+---
+
+## 19. Thinking control: `reasoning_effort` is native on the 128k profile
+
+Not a benchmark — an API-contract result, recorded because it is what an agent client actually needs
+and because the failure mode is silent. Reviewed on **2026-12-10** against the served profile and the
+**v0.2.29** sources (`terminal/serve/frontend.py`, `openai_to_messages`; `terminal/serve/qwen4_dialect.py`,
+`EFFORT` / `template_kwargs`; `terminal/serve/server.py`, `Service.reasoning_budget` and the
+`/v1/models` handler).
+
+`/v1/chat/completions` takes the level directly, and maps a client's word onto the four the model's
+`chat_template.jinja` accepts:
+
+| Request | Engine |
+|---|---|
+| `reasoning_effort: none` (also `off`, `minimal`, `disabled`, `false`) | thinking off, 0 reasoning tokens → template `off` |
+| `reasoning_effort: low` | `low` |
+| `reasoning_effort: medium` | `high` (the template has no `medium` and raises on it, so the map translates) |
+| `reasoning_effort: high`, or omitted | `high` (template default) |
+| `reasoning_effort: xhigh` (also `max`, `maximum`) | `xhigh` |
+| `chat_template_kwargs: {enable_thinking: false}` | thinking off, 0 reasoning tokens |
+| `reasoning_budget_tokens: N` (also `thinking_budget`, `thinking_budget_tokens`, `thinking_token_budget`) | flat cap: `</think>` is closed after N thinking tokens; `0` = no cap |
+
+Two traps, both silent:
+
+1. **`enable_thinking` outside `chat_template_kwargs` is ignored.** `openai_to_messages` reads it only
+   from `chat_template_kwargs`, and only `false` has an effect (it replaces the whole kwargs set with
+   `enable_thinking: false`). A body carrying a top-level `"enable_thinking": false` next to `messages`
+   is accepted and still thinks at `high`.
+2. **Nothing advertises the capability.** `GET /v1/models` in v0.2.29 emits id, context length, output
+   cap, status, aliases and modalities — there is no `capabilities` key at all, and `llama-swap` v272
+   proxies that object unchanged. A client that enables its thinking-effort selector on
+   `capabilities.reasoning` (Pi's path) hides the control on a backend that supports it fully; it has to
+   be told `reasoning: true` in its own model override, and it has to map its `off` level to
+   `reasoning_effort: "none"` rather than to an omitted field, because omitted is `high`.
+
+Throughput is unaffected: the levels change the prompt header and the presence of a reasoning block,
+not the prefill or decode rate measured in §5–§9.

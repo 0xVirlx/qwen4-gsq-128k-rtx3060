@@ -564,6 +564,40 @@ Then re-run with `--vision-reserve-mib` lowered by 128 MiB. Keep going while fre
 **≥ 350 MiB under a 130k-token request** (≥ 900 MiB on the stock 0.1.77 engine); that is the margin
 this profile was tuned to.
 
+### 7. Thinking is a switch, not a prompt trick
+
+The profile thinks at `high` by default, and the level is a request field — no `/no_think` suffix in
+the message, no system-prompt coaxing. `terminal/serve/frontend.py` (`openai_to_messages`) maps a
+client's word onto the four levels the model's `chat_template.jinja` accepts, via the Qwen4 map in
+`terminal/serve/qwen4_dialect.py`. On `POST /v1/chat/completions`:
+
+| The request carries | What the engine does |
+|---|---|
+| `"reasoning_effort": "none"` (also `off`, `minimal`, `disabled`, `false`) | thinking **off** — 0 reasoning tokens, the template renders `off` |
+| `"reasoning_effort": "low"` | `low` |
+| `"reasoning_effort": "medium"` | **maps to `high`** — the template has no `medium` and would raise on it |
+| `"reasoning_effort": "high"`, or the field omitted | `high` (the template default) |
+| `"reasoning_effort": "xhigh"` (also `max`, `maximum`) | `xhigh` |
+| `"chat_template_kwargs": {"enable_thinking": false}` | thinking **off** — 0 reasoning tokens |
+| `"reasoning_budget_tokens": N` (also `thinking_budget`, `thinking_budget_tokens`, `thinking_token_budget`) | flat cap: `</think>` is closed after N thinking tokens and the model answers; `0` means no cap |
+
+The Responses-style `"reasoning": {"effort": "low"}` is read by the same function, and `/v1/messages`
+has the Anthropic spellings (a `thinking` block with `budget_tokens`, or `output_config.effort`).
+
+Two things to know before wiring a client to it:
+
+* **`enable_thinking` at the top level of the body is ignored silently.** Only the copy inside
+  `chat_template_kwargs` is read, and only `false` has an effect. `{"enable_thinking": false}` next to
+  `messages` does nothing at all: the request still thinks at `high` while the client believes it asked
+  for none.
+* **Neither `/v1/models` nor `llama-swap` v272 advertises reasoning support.** Strata's model object
+  reports context, output cap and modalities; there is no `capabilities.reasoning`, and llama-swap
+  passes that object through untouched. Clients and gateways that gate their *thinking effort* selector
+  on that discovery (Pi among them) will hide the control on a backend that supports it perfectly well.
+  Declare it in the client's own config — `reasoning: true` in the model override — and, if the client
+  maps its `off` level to "omit the field", map it to `reasoning_effort: "none"` instead: omitting the
+  field is `high`, not off.
+
 ---
 
 ## What Didn't Work (and Why)
