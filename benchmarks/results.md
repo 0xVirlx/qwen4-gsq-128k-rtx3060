@@ -409,6 +409,11 @@ single-stream, at c=4 on 4k prompts, at 16k single-stream and at 4 × 23k concur
 fixed reservation rather than a load-dependent collapse. There is no slack left for a fifth slot or
 a larger KV. The gate floor was 200 MiB, and it holds.
 
+One live observation to go with it: after a burst of interactive requests the elastic KV keeps the
+allocation it grew into, and the resident profile then reads **~316 MiB** free instead of 373.7 —
+same regime, still above the 200 MiB gate, but not a number that stays put for the life of the
+process. The 373.7 figure is the *minimum under the gate suite*, not a constant.
+
 ### Quality: `EXACT` is bit-identical, `FAST` is not
 
 Same greedy (temp 0) 200-token generation on the frozen prompt, sha256 over the full text:

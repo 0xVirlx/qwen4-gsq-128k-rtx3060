@@ -30,7 +30,7 @@ rejected arms: [`benchmarks/results.md`](benchmarks/results.md).
 | Decode | 60.7 tok/s single-stream; 40.8 tok/s aggregate at concurrency 4 (44.9 on short requests) |
 | Expert residency | **88.6 %** of expert bytes in VRAM (`91.1 %` in `EXACT` mode) — up from 71.6 % |
 | KV cache | `q4_0`, 0.70 GiB at 131072 tokens (was 1.00 GiB with `k8v4`) |
-| Worst-case VRAM free | **373.7 MiB** NVML minimum — identical at c=4, at 4 × 23k concurrent and at a 130,592-token request |
+| Worst-case VRAM free | **373.7 MiB** NVML minimum — identical at c=4, at 4 × 23k concurrent and at a 130,592-token request (after an interactive burst the elastic KV keeps its allocation, so the resident profile can read ~316 MiB) |
 | Long-context recall | needle `ZX-4471-QQ` recovered at 108,855 tokens, 1,076 tok/s prefill |
 | Tools | 7/7 gates: stream + non-stream tool calls, `tool` role round-trip, code/JSON quality |
 | Host RAM | 15 GB, 0 B swap |
