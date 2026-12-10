@@ -1,5 +1,5 @@
 {
-  "exe": "component:strata-q4-lite/strata-q4-lite",
+  "exe": "/opt/llama/strata-bwq4-sm86/strata-q4-lite",
   "args": [
     "--model",
     "/models-cache/qwen4-strata/Qwen4-35B-A3B-Compact.strata",

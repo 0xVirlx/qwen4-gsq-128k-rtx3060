@@ -1,15 +1,22 @@
 # qwen4-gsq-128k
 
-**952 tok/s prefill · 4 × 128K concurrent slots · 83.6 % of the expert bytes on the card · a 130,592-token request with 0 OOM · a 108,855-token needle recovered · 7/7 streaming tool-calling gates** — Qwen4-35B-A3B on a single RTX 3060 12 GB with 15 GB of host RAM.
+**1,120 tok/s prefill · 4 × 128K concurrent slots · 88.6 % of the expert bytes on the card · a 130,592-token request with 0 OOM · a 108,855-token needle recovered at 1,076 tok/s · 7/7 streaming tool-calling gates** — Qwen4-35B-A3B on a single RTX 3060 12 GB with 15 GB of host RAM.
 
 This is the recipe that is actually deployed, not a benchmark prototype: a hybrid `llama-swap`
-gateway in front of two engines. **Strata v0.2.29** (`strata-q4-lite` 0.1.77) serves the 4-slot
-128K serving profile; **`llama.cpp`** serves the 1M long-context fallback. Both run on one consumer
-card with `q4_0` KV, an `engram-IQ4_NL` per-layer-embedding table, and 938 MiB of NVML headroom left
-under full concurrency.
+gateway in front of two engines. **Strata v0.2.29** — running our own `strata-q4-lite` **0.1.78**
+build, compiled with `-DQ4LITE_BW_Q4=ON` — serves the 4-slot 128K serving profile;
+**`llama.cpp`** serves the 1M long-context fallback. Both run on one consumer card with `q4_0` KV, an
+`engram-IQ4_NL` per-layer-embedding table, and 374 MiB of NVML headroom left under full concurrency.
 
-Every number here was measured on 2026-12-09 on the machine in [Hardware](#hardware). Raw tables,
-including the rejected arms: [`benchmarks/results.md`](benchmarks/results.md).
+The engine is part of the recipe, not a detail: the stock 0.1.77 component was built without
+`Q4LITE_BW_Q4`, so `STRATA_NV_Q4` does nothing on it. Rebuilding the same source with the flag turns
+on a bandwidth-optimised prefetch path worth **+17.8 % prefill**, and the switch inside 0.1.78
+matters too — `EXACT` is byte-identical to stock, `FAST` is not. §16 of
+[`benchmarks/results.md`](benchmarks/results.md) is the A/B.
+
+Every number here was measured on the machine in [Hardware](#hardware): waves 1–4A on 2026-12-09 with
+the stock 0.1.77 engine, the engine A/B on 2026-12-10 with 0.1.78. Raw tables, including the
+rejected arms: [`benchmarks/results.md`](benchmarks/results.md).
 
 ---
 
@@ -17,14 +24,14 @@ including the rejected arms: [`benchmarks/results.md`](benchmarks/results.md).
 
 | | |
 |---|---|
-| Serving profile | `qwen4-gsq-128k` — Strata v0.2.29, `--parallel 4`, 4 × 131072 ctx, resident (`ttl: 0`) |
+| Serving profile | `qwen4-gsq-128k` — Strata v0.2.29 + `strata-q4-lite` **0.1.78** (`STRATA_NV_Q4=1`), `--parallel 4`, 4 × 131072 ctx, resident (`ttl: 0`) |
 | Long-context fallback | `qwen4-gsq-1m` — `llama.cpp`, 1 × 1048576 ctx, `ttl: 300`, ~52 s to load |
-| Prefill | **952 tok/s** at a 15,895-token prompt; 957 tok/s at a 4k shared prompt |
-| Decode | 62.7 tok/s single-stream; 36.9 tok/s aggregate at concurrency 4 (44.9 on short requests) |
-| Expert residency | **83.6 %** of expert bytes in VRAM (7022 of 8189 MiB) — up from 71.6 % |
+| Prefill | **1,120.0 tok/s** at 2k; **1,118.7 tok/s** at a 15,895-token prompt; 1,066.5 tok/s at 130,592 tokens |
+| Decode | 60.7 tok/s single-stream; 40.8 tok/s aggregate at concurrency 4 (44.9 on short requests) |
+| Expert residency | **88.6 %** of expert bytes in VRAM (`91.1 %` in `EXACT` mode) — up from 71.6 % |
 | KV cache | `q4_0`, 0.70 GiB at 131072 tokens (was 1.00 GiB with `k8v4`) |
-| Worst-case VRAM free | **938 MiB** NVML minimum at c=4 and at a 130,592-token request |
-| Long-context recall | needle `ZX-4471-QQ` recovered at 108,855 tokens |
+| Worst-case VRAM free | **373.7 MiB** NVML minimum — identical at c=4, at 4 × 23k concurrent and at a 130,592-token request |
+| Long-context recall | needle `ZX-4471-QQ` recovered at 108,855 tokens, 1,076 tok/s prefill |
 | Tools | 7/7 gates: stream + non-stream tool calls, `tool` role round-trip, code/JSON quality |
 | Host RAM | 15 GB, 0 B swap |
 
@@ -45,11 +52,12 @@ shared 4k system prompt.
 | Baseline `llama.cpp`, `-ub 128` | `llama.cpp`, `--moe-cache-mib 4400`, `--op-offload` | BF16 n-gram, 38.15 GiB | 284.2 | 42.1 | 32.6 | 332 MiB |
 | Tuned `llama.cpp`, `-ub 512` | same, ubatch raised | BF16 n-gram, 38.15 GiB | 417.5 | 42.7 | 44.4 | 406 MiB |
 | Tuned `llama.cpp` + `engram-IQ4_NL` | same | **`engram-IQ4_NL`, 10.7 GiB** | 440.8 | **56.4** | 46.4 | 418 MiB |
-| **Shipped hybrid: Strata v0.2.29** | Strata, `--kv q4_0`, `--vision-reserve-mib 380` | `engram-IQ4_NL` | **957.3** | **62.7** | 36.9 | **938 MiB** |
+| **Strata v0.2.29, stock 0.1.77** | Strata, `--kv q4_0`, `--vision-reserve-mib 380` | `engram-IQ4_NL` | 957.3 | 62.7 | 36.9 | 938 MiB |
+| **Shipped: engine 0.1.78, `Q4LITE_BW_Q4=ON`** | Strata 0.1.78, `STRATA_NV_Q4=1` (FAST), same flags | `engram-IQ4_NL` | **1120.0** | 60.7 | **40.8** | **373.7 MiB** |
 | 1M fallback: `llama.cpp` | `-ub 16 --no-op-offload --moe-cache-mib 448` | `engram-IQ4_NL` | 53 (4k) | **39.9** | — | 52–56 MiB |
 | 1M from Strata (rejected) | `--max-ctx 1048576 --parallel 1` | `engram-IQ4_NL` | 541.8 (812k prompt) | 34.75 | — | 928 MiB |
 
-Three separate wins, in the order they were found:
+Four separate wins, in the order they were found:
 
 1. **`-ub 512` buys prefill, not decode** (+47 % prefill, decode flat). Prefill is a batched GEMM;
    that is the one place the GPU has spare SMs on this card.
@@ -59,13 +67,20 @@ Three separate wins, in the order they were found:
 3. **Strata's expert placement beats `llama.cpp`'s static sizing.** Two flags — `--kv q4_0` and
    `--vision-reserve-mib 380` — move 0.8 GiB of experts onto the card and leave 938 MiB of headroom
    where the `llama.cpp` arms had ~400.
+4. **Rebuilding the engine with `-DQ4LITE_BW_Q4=ON` buys prefill, and the free-VRAM margin pays for
+   it.** The mixers state arena shrinks 1236.5 → 596.5 MiB, that room becomes experts (83.4 → 88.6 %
+   on the card) and the expert-prefetch path widens: +17.8 % prefill at 2k, +17.1 % at 16k, +11.2 %
+   aggregate at c=4, decode flat. The bill is 937.7 → **373.7 MiB** of NVML headroom — a fixed
+   reservation, not a collapse, but the margin is now thin enough that there is no room for a fifth
+   slot or a larger KV.
 
 The one thing it does *not* win is concurrency on long shared prompts (32.2 tok/s aggregate in the
 **S1** throughput suite — the `c1`/`c2`/`c4`/`c1 long` scenarios described in
-[Method](benchmarks/results.md#method) — against 46.4 for `llama.cpp`). On the short-request serving
-path that this gateway actually serves, the same profile posts **44.9 tok/s aggregate**; the
-serving-contract gates that accept or reject a profile are the separate **S2** suite. Both figures
-are in the raw data; neither is hidden.
+[Method](benchmarks/results.md#method) — against 46.4 for `llama.cpp`). The 0.1.78 rebuild narrows
+that gap without closing it: 40.8 tok/s aggregate at c=4 against 36.7 for the stock engine, still
+under `llama.cpp`'s 46.4. On the short-request serving path that this gateway actually serves, the
+same profile posts **44.9 tok/s aggregate**; the serving-contract gates that accept or reject a
+profile are the separate **S2** suite. Both figures are in the raw data; neither is hidden.
 
 ---
 
@@ -77,12 +92,13 @@ are in the raw data; neither is hidden.
               ┌───────────────────────────────┴───────────────────────────────┐
               │                                                               │
    qwen4-gsq-128k  (resident, ttl: 0, preloaded)                qwen4-gsq-1m  (ttl: 300)
-   Strata v0.2.29 / strata-q4-lite 0.1.77                       llama.cpp (qwen4exp extensions)
+   Strata v0.2.29 / strata-q4-lite 0.1.78 (BW_Q4)               llama.cpp (qwen4exp extensions)
    4 slots × 131072, --parallel 4                              1 slot × 1048576
    --kv q4_0, --vision-reserve-mib 380                          -ub 16 --no-op-offload
-   83.6 % experts in VRAM                                       --moe-cache-mib 448
-   938 MiB free under c=4                                       load ~52 s, 52–56 MiB free
-   proxy → 127.0.0.1:8140                                      proxy → 127.0.0.1:8128
+   STRATA_NV_Q4=1                                               --moe-cache-mib 448
+   88.6 % experts in VRAM, 1120 tok/s prefill                   load ~52 s, 52–56 MiB free
+   373.7 MiB free under c=4                                     proxy → 127.0.0.1:8128
+   proxy → 127.0.0.1:8140
 ```
 
 * **One endpoint, two model names.** Clients ask for `qwen4-gsq-128k` (aliases `qwen4-128k`,
@@ -99,7 +115,8 @@ Configs in this repo:
 
 * [`config/llama-swap.yaml`](config/llama-swap.yaml) — the gateway, both profiles.
 * [`config/strata-compact-128k.json`](config/strata-compact-128k.json) — the Strata run config the
-  128k profile points at. This is the file that carries the two tuning flags.
+  128k profile points at. It carries the two tuning flags *and* the `exe` line, which now points at
+  the bundled 0.1.78 binary.
 * [`docker/docker-compose.yml.example`](docker/docker-compose.yml.example) — the four bind mounts,
   one reserved GPU, loopback port.
 
@@ -184,13 +201,16 @@ The measured host, for reference against your own numbers:
 
 The CPU is the hard ceiling on expert throughput: ~984 scattered `IQ2/IQ3` expert `GEMV`s per token
 are issued from host memory in the `llama.cpp` profiles. Strata's contribution is to stop paying
-that cost for 83.6 % of the expert bytes.
+that cost for 88.6 % of the expert bytes.
 
 ### Software
 
-* **NVIDIA driver with CUDA 12.4 support.** The Strata runtime used here is the
-  `strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12` build; a `cuda13` build is published alongside it
-  and either works, but the `llama.cpp` binary has to match.
+* **NVIDIA driver with CUDA 12.4 support.** The Strata runtime used here is our own
+  `strata-q4-lite` **0.1.78** build (`cuda12`, `sm_86`), packaged exactly like the published
+  `0.1.77` component: `libcudart.so.12` next to the binary and `RUNPATH=$ORIGIN`. The stock 0.1.77
+  component still works as a fallback and as the A/B control — it just cannot honour
+  `STRATA_NV_Q4`, because it was compiled without `-DQ4LITE_BW_Q4=ON`. Either way the `llama.cpp`
+  binary has to match the CUDA major.
 * **`llama-swap` v272 or newer** (`v280` at the time of writing) — the capacity router, `store`,
   `hooks.on_startup.preload` and `apiKeys` keys used below are from that line.
 * **A `llama.cpp` build with the `qwen4exp` extensions.** Upstream since commit `74e7f4465`
@@ -229,6 +249,13 @@ Strata packs, the Strata PLE table, the vision tower and the tokenizer pack;
 n-gram tables and the MTP patch. The `engram-IQ4_NL` table is a third repo
 (`inference-snaps/Qwen4-35B-A3B-GGUF-5GB`), shipped as three `.01`/`.02`/`.03` parts.
 
+**The engine that serves the shipped profile is not the published one.** It is built from the same
+source as the `strata-q4-lite` component (`github.com/Niko1221/Strata` @ `3c18849d`) with
+`-DQ4LITE_BW_Q4=ON -DQ4LITE_CUDA_ARCH=86`. That single flag is the difference between an engine that
+honours `STRATA_NV_Q4` and one that silently ignores it — the published 0.1.77 was compiled without
+it. Build commands in [Engines](#2-engines); the measured A/B against stock is §16 of
+[`benchmarks/results.md`](benchmarks/results.md).
+
 ---
 
 ## Quickstart
@@ -239,8 +266,8 @@ for binaries. Set them once, then pick a deployment.
 > **Bind to loopback.** `llama-swap` defaults to `0.0.0.0:8080`, i.e. every interface. Every command
 > here passes `-listen 127.0.0.1:8080`; do the same, and the gateway answers nothing from the
 > network. If you must expose it, add `apiKeys:` to [`config/llama-swap.yaml`](config/llama-swap.yaml)
-> — llama-swap then requires a bearer key — and put it behind a TLS reverse proxy that terminates
-> TLS itself.
+> — llama-swap then requires an API key in the `Authorization` header — and put it behind a TLS
+> reverse proxy that terminates TLS itself.
 
 ### Deployment: Docker or bare metal
 
@@ -333,8 +360,12 @@ cat Qwen4-35B-A3B-engram-IQ4_NL.gguf_file.0{1,2,3} > Qwen4-35B-A3B-engram-IQ4_NL
   | grep -cE -- '--ple|--lzm|--moe-cache-mib|--op-offload|--no-mmproj-offload'
 # 5+ matches required; 0 means the build predates the extensions
 
-# Strata v0.2.29 (strata-q4-lite 0.1.77)
+# Strata v0.2.29 control wrapper (drives whichever engine binary the run config names)
 /opt/llama/strata-v0.2.29/control/bin/strata --version
+
+# the engine itself, and the mode it was built with
+/opt/llama/strata-bwq4-sm86/strata-q4-lite --version      # 0.1.78
+readelf -d /opt/llama/strata-bwq4-sm86/strata-q4-lite | grep RUNPATH   # [$ORIGIN]
 ```
 
 A build older than `74e7f4465` still serves the 128k profile — Strata needs none of those flags —
@@ -345,6 +376,38 @@ measured binary is a local `sm_86` + `znver4` build; from upstream source:
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=ON
 cmake --build build --config Release -j
 ```
+
+#### The Strata engine build (0.1.78, `Q4LITE_BW_Q4=ON`)
+
+```bash
+git clone https://github.com/Niko1221/Strata && cd Strata
+git checkout 3c18849d1ec6a9d737c05a691b0f339f502da6e5
+
+cmake -S engine/src/q4lite -B build-q4lite-bw -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DQ4LITE_CUDA_ARCH=86 \
+  -DQ4LITE_BW_Q4=ON
+cmake --build build-q4lite-bw -j6            # ~90 s on 6 cores
+
+# package it like a released component: rpath + the CUDA runtime beside the binary
+install -d /opt/llama/strata-bwq4-sm86
+install -m 0755 build-q4lite-bw/strata-q4-lite /opt/llama/strata-bwq4-sm86/
+cp /usr/local/cuda-12.4/lib64/libcudart.so.12 /opt/llama/strata-bwq4-sm86/
+patchelf --set-rpath '$ORIGIN' /opt/llama/strata-bwq4-sm86/strata-q4-lite
+```
+
+`$ORIGIN` plus the bundled `libcudart.so.12` is not cosmetic: it is what lets the binary run inside
+the container with no `LD_LIBRARY_PATH` and no CUDA toolkit installed in the image, which is exactly
+how the published component is packaged. Skip `patchelf` and the engine fails to start with a
+`libcudart` resolution error, or worse, silently picks up a host runtime of the wrong major.
+
+Then select the mode through the gateway's `env`, not through the binary:
+
+| Env | Mode | Use |
+|---|---|---|
+| `STRATA_NV_Q4=1` | `FAST` | the shipped profile: +17.8 % prefill, numerics not bit-reproducible |
+| `STRATA_NV_Q4=1` `STRATA_NV_Q4_EXACT=1` | `EXACT` | byte-identical to 0.1.77, +4.5 % prefill |
+| *(unset)* | stock path | the 0.1.77 behaviour, for A/B runs |
 
 ### 3. Strata run config
 
@@ -369,8 +432,10 @@ accepted and **ignored** by this build; only `--vision-reserve-mib` moves the sp
 **Without the vision tower**, `Qwen4-35B-A3B-Vision.strata` is optional but the `--vision` entry in
 `args` is not: remove it, or the engine fails on a path that does not exist. Then re-tune
 `--vision-reserve-mib` downward — the shipped `380` assumes the tower is loaded. Start at `256` and
-step in `128` MiB while `nvidia-smi` still reports **≥ 900 MiB free under a 130k-token request**;
-that is the same rule the vision case follows, from a lower starting point.
+step in `128` MiB while free VRAM still holds **≥ 350 MiB under a 130k-token request** (with the
+stock 0.1.77 engine the equivalent floor is **≥ 900 MiB**; §16 of
+[`benchmarks/results.md`](benchmarks/results.md) explains why the two differ). It is the same rule
+the vision case follows, from a lower starting point.
 
 ### 4. Gateway
 
@@ -408,8 +473,9 @@ nvidia-smi --query-gpu=memory.used,memory.free --format=csv
 ```
 
 Pass criteria: the alias resolves to the 128k profile, the answer is coherent, and free VRAM sits
-near **938 MiB** with the 4-slot profile loaded. Well below that, the engine is over budget — raise
-`--vision-reserve-mib` by 128 and restart the profile.
+near **374 MiB** with the 4-slot profile loaded (**938 MiB** if you are still on the stock 0.1.77
+engine). Well below that, the engine is over budget — raise `--vision-reserve-mib` by 128 and restart
+the profile.
 
 ### 6. Measure your own numbers
 
@@ -421,8 +487,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   "max_tokens":160,"temperature":0.7}' | jq -r '.timings.predicted_per_second'
 ```
 
-Then re-run with `--vision-reserve-mib` lowered by 128 MiB. Keep going while `nvidia-smi` still
-reports ≥ 900 MiB free under a 130k-token request; that is the margin this profile was tuned to.
+Then re-run with `--vision-reserve-mib` lowered by 128 MiB. Keep going while free VRAM still holds
+**≥ 350 MiB under a 130k-token request** (≥ 900 MiB on the stock 0.1.77 engine); that is the margin
+this profile was tuned to.
 
 ---
 
@@ -434,7 +501,7 @@ card it is where the hours actually go.
 | Attempt | Result | Verdict |
 |---|---|---|
 | **ExLlamaV3** for the 128k profile | OOM at **810 tokens** of context on 15 GB RAM; the loader needs multiple full-precision copies of the expert set | Dead on this host. No tuning recovered it. |
-| **MTP speculative decoding** in Strata (`--mtp --spec 2/3`) | Drafter loads fine (203.4 MiB fp32 weights, 249 MiB scratch + KV, 1.5 s) and then **`drafts_offered: 0`, `drafts_accepted: 0`** at both `temperature 0.7` and `temperature 0`. The 2159 MiB reserve costs 21 points of experts; decode falls to 54.6 tok/s (`--spec 2`) and 44.7 tok/s (`--spec 3`) | Removed. It pays nothing and costs 21 % of the residency. |
+| **MTP speculative decoding** in Strata (`--mtp --spec 2/3`) | The drafter loads fine (203.4 MiB fp32 weights, 249 MiB scratch + KV, 1.5 s) and, measured at `--parallel 1`, it is genuinely **live**: `58.25 %` acceptance at temp 0 and `47.3 %` at temp 0.7. The `drafts_offered: 0` reported by the 4-slot arms was a batch-mode telemetry bug — the batch verifier passes a `nullptr` counter block and writes `0 0` — not a dead drafter. The 2159 MiB reserve still costs 21 points of experts, and decode falls to 54.6 tok/s (`--spec 2`) and 44.7 tok/s (`--spec 3`) | **Not shipped.** On a 12 GB card four slots cannot afford the reserve: K=2 needs ~65–70 % acceptance to break even, which greedy single-slot reaches and sampling loses. The correction, and what it invalidates, is §10 of [`benchmarks/results.md`](benchmarks/results.md). |
 | **MTP on the `llama.cpp` side** | A GGUF-side MTP weight patch accepted drafts but with **lower acceptance** than the plain path, and the 1M profile OOMs during load regardless of cache size | Not shipped. The 256k/512k single-slot arms are retired with it. |
 | **Custom RAM PLE-LRU cache** (`--ple-cache-mib 128/512`) | A **regression**: c4 decode 21.1 → 13.0 / 12.2 tok/s (−38 % / −42 %), `c1 long` 60.4 → 41.4 / 42.8. Caching 128–512 MiB of a 10.7 GiB table evicts MoE experts from the same VRAM pool; on a 15 GB host with 0 B swap the PLE is already served from page cache. Above 512 MiB the build refuses to allocate and silently disables the cache | Shipped **without** `--ple-cache-mib`. Numbers: §4 of [`benchmarks/results.md`](benchmarks/results.md) |
 | **`gpu-unlock` (raising the card's power/clock cap)** | +3–8 % prefill, at the cost of a **VFIO FLR wedge** on reset — the GPU sometimes fails to come back after a driver reload, which on a single-GPU host means a physical reboot | Risk/reward rejected. A serving box does not trade reboot-ability for 5 % prefill. |
@@ -472,7 +539,7 @@ Method detail, all tables, the [T0–T4 tuning sweep](benchmarks/results.md#9-tu
 README.md
 .gitignore                        local configs, logs, model artefacts
 config/llama-swap.yaml            gateway: qwen4-gsq-128k (Strata) + qwen4-gsq-1m (llama.cpp)
-config/strata-compact-128k.json   Strata run config: --kv q4_0, --vision-reserve-mib 380
+config/strata-compact-128k.json   Strata run config: exe → the 0.1.78 build, --kv q4_0, --vision-reserve-mib 380
 docker/docker-compose.yml.example four bind mounts, one GPU, loopback port
 benchmarks/results.md             measured tables, rejected arms, tuning sweep
 systemd/qwen4-keepalive.service   oneshot reload of the resident 128k profile

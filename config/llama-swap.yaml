@@ -1,12 +1,17 @@
-# llama-swap configuration — the deployed one; every figure was measured on 2026-12-09.
+# llama-swap configuration — the deployed one; throughput figures measured 2026-12-09 (stock
+# engine) and 2026-12-10 (the 0.1.78 engine A/B).
 #
 # Two profiles, one card:
 #
-#   qwen4-gsq-128k   4 slots x 131072 ctx, served by Strata v0.2.29 (strata-q4-lite 0.1.77)
-#                    preloaded at startup, ttl 0, 83.6 % of the expert bytes on the card,
-#                    957 tok/s prefill and 62.7 tok/s decode at a 4k shared prompt,
-#                    ~36.9 tok/s aggregate at concurrency 4, 938 MiB NVML free under load.
-#                    See benchmarks/results.md sections 7 and 11.
+#   qwen4-gsq-128k   4 slots x 131072 ctx, served by Strata v0.2.29 with our own strata-q4-lite
+#                    0.1.78 build (-DQ4LITE_BW_Q4=ON, libcudart.so.12 + RUNPATH=$ORIGIN bundled,
+#                    STRATA_NV_Q4=1 = BW_Q4 "FAST" mode).
+#                    preloaded at startup, ttl 0, 88.6 % of the expert bytes on the card,
+#                    1120 tok/s prefill at 2k / 1118.7 at 16k / 1066.5 at 130592 tok,
+#                    60.7 tok/s decode, ~40.8 tok/s aggregate at concurrency 4,
+#                    373.7 MiB NVML free under load (a fixed reservation: identical at c=4,
+#                    at 4 x 23k concurrent and at a 130k-token request).
+#                    See benchmarks/results.md sections 12, 13 and 16.
 #
 #   qwen4-gsq-1m     1 slot x 1048576 ctx, served by llama.cpp with the qwen4exp extensions,
 #                    -ub 16 --no-op-offload --moe-cache-mib 448, loads in ~52 s.
@@ -78,20 +83,31 @@ hooks:
 models:
 
   # ------------------------------------------------------------------ 128k, 4 slots, Strata
-  # Strata v0.2.29 wraps its own engine (`strata-q4-lite` 0.1.77) behind an OpenAI-compatible
-  # server on :8140. llama-swap proxies to it; it does not launch llama.cpp for this profile.
+  # Strata v0.2.29 wraps its own engine behind an OpenAI-compatible server on :8140. llama-swap
+  # proxies to it; it does not launch llama.cpp for this profile. The engine binary is our own
+  # 0.1.78 build, named by `exe` in the Strata run config (config/strata-compact-128k.json) — the
+  # published 0.1.77 component cannot honour STRATA_NV_Q4 at all, because it was compiled without
+  # -DQ4LITE_BW_Q4=ON.
   #
-  # Measured (benchmarks/results.md 6/7/8/11): prefill 957 tok/s at a 4k shared prompt and 952
-  # tok/s at a 15.9k prompt, decode 62.7 tok/s single-stream, 36.9 tok/s aggregate at concurrency
-  # 4, 44.9 tok/s aggregate on short requests, 4/4 requests. Tools work in both stream and
-  # non-stream modes, and multi-turn `tool` role messages round-trip correctly.
+  # Measured (benchmarks/results.md 12/13/16), stock 0.1.77 -> 0.1.78 BW_Q4:
+  #   prefill      951.0 -> 1120.0 tok/s at 2k   (+17.8 %)
+  #                955.5 -> 1118.7 tok/s at 16k  (+17.1 %)
+  #                912.8 -> 1066.5 tok/s at 130592 tok, 0 OOM
+  #   decode       61.6  -> 60.7 tok/s single-stream (flat)
+  #   c=4 agg      36.7  -> 40.8 tok/s (+11.2 %); 44.9 tok/s on short requests
+  #   experts      83.4 % -> 88.6 % on the card (91.1 % with STRATA_NV_Q4_EXACT=1)
+  #   NVML free    937.7 -> 373.7 MiB, identical at c=4, at 4 x 23k concurrent and at 130k
+  #   recall       needle ZX-4471-QQ at 108855 tok PASS, 1076 tok/s prefill
+  #   gates        S2 7/7 PASS (stream + non-stream tool calls, tool role round-trip, c=4,
+  #                code/JSON quality, container compat)
+  # Tools work in both stream and non-stream modes, and multi-turn `tool` role messages
+  # round-trip correctly.
   #
   # The tuned engine flags live in the Strata run config, mirrored in this repo as
   # config/strata-compact-128k.json:
   #   --kv q4_0                 0.70 GiB of KV at 131072 instead of 1.00 GiB (k8v4)
   #   --vision-reserve-mib 380  expert floor = 640 + 380 = 1020 MiB kept free of experts
-  # That yields 83.6 % of the expert bytes on the card (was 71.6 %) with 938 MiB NVML free under
-  # c=4 and at a 130592-token request, 0 OOM. Serving-contract gates: 7/7 PASS.
+  # 373.7 MiB of the margin is all that is left: no fifth slot, no larger KV.
   qwen4-gsq-128k:
     # The name Strata reports upstream; clients ask for `qwen4-gsq-128k` and llama-swap rewrites
     # it to this.
@@ -112,6 +128,11 @@ models:
       - HOME=/tmp
       - STRATA_COMPONENTS_DIR=/opt/llama/strata-v0.2.29/components
       - STRATA_ENGINE_BACKEND=cuda
+      # BW_Q4 "FAST" mode. The engine must be the -DQ4LITE_BW_Q4=ON build; on the stock 0.1.77
+      # component this variable hits the "built without" branch and is ignored silently.
+      # Add STRATA_NV_Q4_EXACT=1 for byte-identical-to-stock output (slower: +4.5 % prefill
+      # instead of +17.8 %).
+      - STRATA_NV_Q4=1
     cmd: >-
       /opt/llama/strata-v0.2.29/control/bin/strata
       serve

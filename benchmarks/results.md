@@ -1,9 +1,14 @@
 # Benchmark results
 
-All measurements on one machine, on 2026-12-09: **RTX 3060 12 GB** (sm_86), 8-vCPU KVM guest on
+All measurements on one machine: **RTX 3060 12 GB** (sm_86, 28 SMs), 8-vCPU KVM guest on
 Zen 4 (AVX-512), **15 GB** DDR5 (57.9 GB/s measured sequential read), 0 B swap. Model
 Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (MoE, 3B active, arch tag `qwen4exp`), PLE/engram table
 `engram-IQ4_NL` (10.7 GiB) unless a section says otherwise.
+
+Two dates, two engines. Waves 1–4A (§1–§15) were measured on **2026-12-09** on the stock
+`strata-q4-lite` **0.1.77**. Waves 5A/5B (§10, §16) were measured on **2026-12-10**, after
+rebuilding the same engine source as **0.1.78 with `-DQ4LITE_BW_Q4=ON`** and A/B-ing it against the
+stock binary on the identical production profile. The shipped profile is the winner of that A/B.
 
 ## Method
 
@@ -212,15 +217,41 @@ One number to be careful with: the FINAL arm's own engine line reports **83.4 %*
 **83.6 %**. Both are the same configuration measured minutes apart — the difference is startup-time
 placement, not a different flag set.
 
-## 10. MTP is rejected on evidence, not on principle
+## 10. MTP: the drafter works, the 4-slot serving profile still loses
 
-`--mtp` loads the drafter fine: 203.4 MiB fp32 weights, 249 MiB scratch + KV, load 1.5 s, reserve
-1000 → 2159 MiB. And then it **offers nothing**: `drafts_offered: 0` and `drafts_accepted: 0` on
-both prompts, at `temperature 0.7` *and* at `temperature 0`. The 2159 MiB reserve costs 21 points
-of experts and decode falls to 54.6 tok/s (`--spec 2`) or 44.7 tok/s (`--spec 3`) — see T2a/T2b.
+The first pass reported `drafts_offered: 0` and `drafts_accepted: 0` at both `temperature 0.7` and
+`temperature 0`, and read that as "MTP offers nothing". **That reading was wrong, and the cause was
+telemetry, not the drafter.** In batch mode (`--parallel 4`) `q4_serve_batch.hpp` passes a `nullptr`
+counter block down to the verify path and then serialises the result as `0 0`. The engine drafts and
+accepts; the counter that gets printed is never wired, so every 4-slot arm reports `0 0` regardless
+of what happened.
 
-A `--spec 2` / `--spec 3` profile that decodes slower and holds fewer experts is strictly worse than
-the non-MTP arm. Removed.
+Measured at `--parallel 1`, where the counters are wired, the drafter does what a drafter is
+supposed to do — 200-token greedy generation on the 2k prompt, `--spec 2`:
+
+| Arm | `drafts_offered` | accepted | acceptance (engine counter) | acceptance (`spec` log) |
+|---|---|---|---|---|
+| stock 0.1.77, temp 0 | 158 | 107 | 67.7 % | **58.25 %** |
+| 0.1.78 BW_Q4, temp 0 | 156 | 105 | 67.3 % | **57.28 %** |
+| 0.1.78 BW_Q4, temp 0.7 | 162 | 96 | 59.3 % | **47.3 %** |
+
+The two accounting columns differ because they count different things — per request versus
+per-round including the warm-up rounds — but both show a live drafter, and the numbers move the way
+speculative decoding is expected to move: down when you sample.
+
+What it costs is unchanged: **2159 MiB of reserve, which is 21 points of expert residency**
+(83.4 % → 63.1 % of the expert bytes on the card). At K=2 a profile needs roughly **65–70 %
+acceptance** just to break even on decode, and it has to hold that while carrying 21 points fewer
+experts. At `--parallel 1` greedy it sits right at the line (67.3 %); under sampling at temp 0.7 it
+drops under it (47.3 %).
+
+That is why the 4-slot serving profile still ships **without** MTP. On a 12 GB card the reserve is
+not a free bet, and this profile has to hold four 128k slots rather than one. The T2a/T2b decode
+figures — 54.6 tok/s (`--spec 2`) and 44.7 tok/s (`--spec 3`) at 63.1 % residency — stand as the
+shipped answer, and they were measured on decode, not on the broken counter.
+
+The correction matters beyond MTP: any conclusion drawn from `drafts_offered` on a multi-slot arm
+was reading a counter that is always `0 0`.
 
 ---
 
@@ -266,6 +297,7 @@ Through the gateway, 6 samples (the first is the post-swap cold outlier): greedy
 | 4-slot profile at **130,592 tokens** | completed, **0 OOM**, NVML free flat at **937.7 MiB** — the elastic KV consumed 20 expert chunks instead of failing |
 | S2 serving contract re-run on FINAL (7 gates) | **PASS**, `failed_gates: []`: tool call stream + non-stream, `tool` role round-trip, c=4, code/JSON quality, container compat. VRAM 1013 free at start → 935 free at end, 54 → 63 °C |
 | End-to-end through llama-swap behind a TLS reverse proxy (`qwen4-gsq-128k`, stream, `tools: [read_file]`) | HTTP 200, 42 SSE chunks, **TTFT 0.339 s**, `finish_reason: tool_calls`, 1 call `read_file(/etc/hostname)`, 1.24 s total |
+| End-to-end on the shipped 0.1.78 (`STRATA_NV_Q4=1`), 2026-12-10, from a client through the same TLS proxy | HTTP 200, **28 SSE chunks**, TTFB **0.235 s**, wall 0.908 s, `finish_reason: tool_calls`, 1 call `read_file({"path":"/etc/hostname"})` reassembled from 7 argument chunks, 45 completion tokens (18 reasoning), **49.6 tok/s wall / 66.9 tok/s after TTFB**; tool result fed back → `finish_reason: stop`, correct answer, 42 chunks, 1.19 s |
 
 The 130k figure is the one that matters for the shipped profile: a maximum-length request on the
 4-slot configuration finishes with the same 938 MiB of headroom it has at idle, because the elastic
@@ -275,16 +307,16 @@ KV allocation borrows expert chunks rather than aborting.
 
 | Profile | Engine | Context | Slots | Resident | Decode |
 |---|---|---|---|---|---|
-| `qwen4-gsq-128k` | Strata v0.2.29 (`strata-q4-lite` 0.1.77) | 4 × 131072 | 4 | yes (`ttl: 0`, preloaded) | 61.6–68.5 tok/s single, 36.9 aggregate @ c4 / 44.9 on short requests |
+| `qwen4-gsq-128k` | Strata v0.2.29 (`strata-q4-lite` **0.1.78**, `-DQ4LITE_BW_Q4=ON`, `STRATA_NV_Q4=1`) | 4 × 131072 | 4 | yes (`ttl: 0`, preloaded) | 60.7 tok/s single, 40.8 aggregate @ c4 / 44.9 on short requests |
 | `qwen4-gsq-1m` | `llama.cpp` build `llama-cpp-qwen4-opt-sm86-znver4` | 1048576 | 1 | no (`ttl: 300`) | 6–13 tok/s cold, 34.9–39.9 warm, ~52 s to load |
 
 Shipped configuration:
 
 | Thing | Value |
 |---|---|
-| `compact-128k.container.json` | `--kv q4_0`, `--vision-reserve-mib 380`, everything else unchanged — mirrored as [`config/strata-compact-128k.json`](../config/strata-compact-128k.json) |
-| `llama-swap.yaml` | `cmd` unchanged, comments expanded to document the measured profile — [`config/llama-swap.yaml`](../config/llama-swap.yaml) |
-| 128k profile as served | 4 slots × 131072, `ttl: 0`, engine floor 1020 MiB, **83.6 %** experts, 937.7 MiB free at c=4, 36.8 tok/s aggregate |
+| `compact-128k.container.json` | `--kv q4_0`, `--vision-reserve-mib 380`, `exe` → the bundled 0.1.78 binary — mirrored as [`config/strata-compact-128k.json`](../config/strata-compact-128k.json) |
+| `llama-swap.yaml` | `cmd` unchanged, `env` gains `STRATA_NV_Q4=1`, comments document the measured profile — [`config/llama-swap.yaml`](../config/llama-swap.yaml) |
+| 128k profile as served | 4 slots × 131072, `ttl: 0`, engine floor 1020 MiB, **88.6 %** experts, 373.7 MiB free at c=4, 40.8 tok/s aggregate |
 | `qwen4-keepalive.timer` | user unit, `OnCalendar=*:0/5` + `OnBootSec=3min`, linger enabled; the script reads `/running` and reloads 128k with a 1-token request **only when nothing is loaded**. Both branches occur in normal operation: `ok: model(s) already loaded` and `reloaded qwen4-gsq-128k: http 200` (20 s) |
 | `qwen4-gsq-1m` | unchanged: `llama.cpp` + `engram-IQ4_NL`, `ttl: 300` |
 
@@ -318,6 +350,111 @@ nvidia-smi --query-gpu=memory.used,memory.free --format=csv -lms 50
 ```
 
 Do not trust these tok/s on your card. Re-run them, then re-tune `--vision-reserve-mib`: start at
-`380`, adjust in steps of `128` MiB, and stop while `nvidia-smi` still reports **≥ 900 MiB free under
-a 130k-token request** for the 128K full-context profile. Lower costs residency, higher costs
-experts; 900 MiB is the floor that survived the 130,592-token request in §12.
+`380`, adjust in steps of `128` MiB, and stop while the free VRAM still holds under a 130k-token
+request — **≥ 900 MiB** with the stock 0.1.77 engine, **≥ 350 MiB** with the 0.1.78 `BW_Q4` build
+(§16 explains why the two floors differ). Lower costs residency, higher costs experts; those are the
+floors that survived the 130,592-token request in §12.
+
+---
+
+## 16. Engine 0.1.78 with `Q4LITE_BW_Q4=ON`: the FAST / EXACT A/B
+
+The shipped 0.1.77 component was compiled **without** `-DQ4LITE_BW_Q4=ON`. Its only `STRATA_NV_Q4`
+string is the "built without" branch (`q4_bw.hpp:126`), so setting the variable on that binary is a
+silent no-op —
+which is exactly why the first attempt at this looked like a null result. Rebuilding the same source
+with the flag on produces **0.1.78** (90 s build) and adds two selectable modes:
+
+| Mode | Env | Behaviour |
+|---|---|---|
+| `EXACT` | `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1` | bandwidth-optimised layout, output byte-identical to 0.1.77 |
+| `FAST` | `STRATA_NV_Q4=1` | same layout, wider effective fetch, numerics **not** bit-reproducible |
+
+```bash
+# https://github.com/Niko1221/Strata @ 3c18849d1ec6a9d737c05a691b0f339f502da6e5
+cmake -S engine/src/q4lite -B build-q4lite-bw -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH=86 -DQ4LITE_BW_Q4=ON
+cmake --build build-q4lite-bw -j6
+patchelf --set-rpath '$ORIGIN' build-q4lite-bw/strata-q4-lite   # + libcudart.so.12 next to it
+```
+
+The A/B ran on the production profile (`--max-ctx 131072 --kv q4_0 --parallel 4 --vision
+--vision-reserve-mib 380`), gateway stopped, one fresh engine per arm, NVML sampled for the minimum
+free value, identical prompts:
+
+| Metric | stock 0.1.77 | 0.1.78 `EXACT` | **0.1.78 `FAST` (shipped)** |
+|---|---|---|---|
+| prefill 2k | 951.0 tok/s | 993.8 (+4.5 %) | **1120.0 (+17.8 %)** |
+| prefill 16k | 955.5 tok/s | 964.6 (+1.0 %) | **1118.7 (+17.1 %)** |
+| decode 2k | 61.58 tok/s | 56.69 (−8 %) | 60.69 tok/s |
+| decode 16k | 60.30 tok/s | 60.09 | 60.24 tok/s |
+| c4 aggregate | 36.7 tok/s | 37.2 | **40.8 (+11.2 %)** |
+| c4 TTFT median | 11.07 s | 10.95 s | **9.55 s** |
+| 130,592-token prefill | 912.8 tok/s | 925.9 | **1066.5 tok/s** |
+| 130,592-token request | 0 OOM, 144.4 s | 0 OOM, 142.8 s | **0 OOM, 124.2 s** |
+| needle `ZX-4471-QQ` @ 108,855 tok | PASS, 923.3 tok/s | PASS, 935.0 | **PASS, 1076.0 tok/s**, 101.7 s wall |
+| experts on card | 83.4 % | 91.1 % | **88.6 %** |
+| NVML free floor | 937.7 MiB | 421.7 MiB | **373.7 MiB** |
+| S2 gates | 7/7 | 7/7 | 7/7 |
+
+Where the extra experts come from: the mixers state arena drops **1236.5 → 596.5 MiB** and that room
+becomes expert weights — 8541 → 9327 expert ids in `EXACT` (83.4 → 91.1 %) and 9074 in `FAST`
+(88.6 %). Decode is flat between stock and `FAST` (60.69 vs 61.58 tok/s at 2k, 60.24 vs 60.30 at
+16k), which is what the flag should do: it changes how prefill fetches expert weights, not the decode
+path. The `EXACT` arm is the exception — 56.69 tok/s at 2k is 8 % under stock from a single run, so
+treat it as a signal rather than a measurement, but it is the reason that arm was not promoted.
+
+**The cost is the entire free-VRAM margin**: 937.7 → 373.7 MiB. That 373.7 is *identical* at 130k
+single-stream, at c=4 on 4k prompts, at 16k single-stream and at 4 × 23k concurrent, so it is a
+fixed reservation rather than a load-dependent collapse. There is no slack left for a fifth slot or
+a larger KV. The gate floor was 200 MiB, and it holds.
+
+### Quality: `EXACT` is bit-identical, `FAST` is not
+
+Same greedy (temp 0) 200-token generation on the frozen prompt, sha256 over the full text:
+
+| Arm | vs stock 0.1.77 |
+|---|---|
+| `EXACT` | **byte-identical** |
+| `FAST` | diverges at ~token 10 — "block of text" (stock) vs "paragraph (repeated many times)" |
+
+What stays identical on `FAST`: the 47-token `get_weather` tool call (byte-identical across all three
+arms), the code-generation output (542 chars, both), math correctness, and the S2.5 code/JSON gate.
+
+One caveat worth stating rather than rounding off: on the *strict-JSON prompt* used for the raw
+quality comparison, `FAST` emitted trailing data after the object in one greedy run (`Extra data:
+line 1 column 84`, 707 chars vs 640 for stock), where stock and `EXACT` parse cleanly. The serving
+gate still passes because its own JSON prompt is answered cleanly, but `FAST` is a numerically
+different kernel path. A caller that needs byte-reproducible sampling — eval harnesses, snapshot
+tests — should pin `STRATA_NV_Q4_EXACT=1` and take +4.5 % instead of +17.8 %.
+
+### Worst case: four concurrent 23k requests
+
+| Measure | Value |
+|---|---|
+| 4 × 23,238-token prompts | completed, 0 OOM, 86.1 s wall |
+| per-slot decode | 4.19 / 4.17 / 4.32 / 59.06 tok/s |
+| per-slot prefill | 555.6 / 366.5 / 1145.8 / 273.3 tok/s |
+| NVML free floor | 373.7 MiB |
+| failures | none, engine alive |
+
+Four long prefills in flight at once is the shape this profile handles worst: three slots crawl at
+~4.2 tok/s decode while the fourth finishes at full speed, because they are competing for the same
+prefill bandwidth. Nothing aborts and the VRAM floor does not move — which is what the serving
+contract asks for — but "4 × 23k concurrent" is shared prefill, not four independent 23k requests.
+
+### What was promoted, and what was not
+
+Promoted: `FAST`, i.e. the 0.1.78 binary with `STRATA_NV_Q4=1` and nothing else. Two files changed —
+the Strata run config's `exe` line and the gateway's `env` block. 0.1.77 is untouched on disk as the
+control and the rollback is restoring those two configs and restarting the gateway.
+
+Not promoted: `EXACT`. It is byte-identical to stock and passes every gate, but its +4.5 % prefill at
+2k and +1.0 % at 16k come with an 8 % *decode* regression at 2k (56.69 vs 61.58 tok/s) for the same
+VRAM cost. A change that trades the metric clients feel for one they mostly do not is not a
+promotion; it is a config switch for people who need reproducibility.
+
+Verification after the promote, in the deployed container: the engine starts from the bundled binary
+with `libcudart.so.12` resolved through `RUNPATH=$ORIGIN`, reports `0.1.78` and
+`vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1`, is up in 22 s, and serves chat through the
+gateway. §12 carries the end-to-end request measured that way.
