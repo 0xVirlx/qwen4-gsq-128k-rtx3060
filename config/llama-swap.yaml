@@ -5,11 +5,13 @@
 #
 #   qwen4-gsq-128k   4 slots x 131072 ctx, served by Strata v0.2.29 with our own strata-q4-lite
 #                    0.1.78 build (-DQ4LITE_BW_Q4=ON, libcudart.so.12 + RUNPATH=$ORIGIN bundled,
-#                    STRATA_NV_Q4=1 = BW_Q4 "FAST" mode).
-#                    preloaded at startup, ttl 0, 88.6 % of the expert bytes on the card,
-#                    1120 tok/s prefill at 2k / 1118.7 at 16k / 1066.5 at 130592 tok,
-#                    60.7 tok/s decode, ~40.8 tok/s aggregate at concurrency 4,
-#                    373.7 MiB NVML free under load (a fixed reservation: identical at c=4,
+#                    STRATA_NV_Q4=1 + STRATA_NV_Q4_EXACT=1 = BW_Q4 "EXACT" mode, output
+#                    bit-identical to stock 0.1.77).
+#                    preloaded at startup, ttl 0, 91.1 % of the expert bytes on the card,
+#                    993.8 tok/s prefill at 2k / 964.6 at 16k / 925.9 at 130592 tok,
+#                    ~60 tok/s decode (56.7 at 2k on one run, 60.1 at 16k),
+#                    37.2 tok/s aggregate at concurrency 4,
+#                    421.7 MiB NVML free under load (a fixed reservation: identical at c=4,
 #                    at 4 x 23k concurrent and at a 130k-token request).
 #                    See benchmarks/results.md sections 12, 13 and 16.
 #
@@ -89,15 +91,17 @@ models:
   # published 0.1.77 component cannot honour STRATA_NV_Q4 at all, because it was compiled without
   # -DQ4LITE_BW_Q4=ON.
   #
-  # Measured (benchmarks/results.md 12/13/16), stock 0.1.77 -> 0.1.78 BW_Q4:
-  #   prefill      951.0 -> 1120.0 tok/s at 2k   (+17.8 %)
-  #                955.5 -> 1118.7 tok/s at 16k  (+17.1 %)
-  #                912.8 -> 1066.5 tok/s at 130592 tok, 0 OOM
-  #   decode       61.6  -> 60.7 tok/s single-stream (flat)
-  #   c=4 agg      36.7  -> 40.8 tok/s (+11.2 %); 44.9 tok/s on short requests
-  #   experts      83.4 % -> 88.6 % on the card (91.1 % with STRATA_NV_Q4_EXACT=1)
-  #   NVML free    937.7 -> 373.7 MiB, identical at c=4, at 4 x 23k concurrent and at 130k
-  #   recall       needle ZX-4471-QQ at 108855 tok PASS, 1076 tok/s prefill
+  # Measured (benchmarks/results.md 12/13/16), stock 0.1.77 -> 0.1.78 BW_Q4 "EXACT":
+  #   prefill      951.0 -> 993.8 tok/s at 2k   (+4.5 %)
+  #                955.5 -> 964.6 tok/s at 16k  (+1.0 %)
+  #                912.8 -> 925.9 tok/s at 130592 tok, 0 OOM
+  #   decode       61.6 -> ~60 tok/s single-stream (56.7 at 2k on a single run, 60.1 at 16k)
+  #   c=4 agg      36.7 -> 37.2 tok/s, c=4 TTFT median 11.07 -> 10.95 s
+  #   experts      83.4 % -> 91.1 % on the card (88.6 % in "FAST", without the _EXACT variable)
+  #   output       byte-identical to stock 0.1.77 on the greedy 200-token sha256 gate, code,
+  #                JSON and math; "FAST" diverges at ~token 10
+  #   NVML free    937.7 -> 421.7 MiB: what the 91.1 % costs ("FAST" sits at 373.7 MiB)
+  #   recall       needle ZX-4471-QQ at 108855 tok PASS, 935.0 tok/s prefill
   #   gates        S2 7/7 PASS (stream + non-stream tool calls, tool role round-trip, c=4,
   #                code/JSON quality, container compat)
   # Tools work in both stream and non-stream modes, and multi-turn `tool` role messages
@@ -107,7 +111,7 @@ models:
   # config/strata-compact-128k.json:
   #   --kv q4_0                 0.70 GiB of KV at 131072 instead of 1.00 GiB (k8v4)
   #   --vision-reserve-mib 380  expert floor = 640 + 380 = 1020 MiB kept free of experts
-  # 373.7 MiB of the margin is all that is left: no fifth slot, no larger KV.
+  # 421.7 MiB of the margin is all that is left: no fifth slot, no larger KV.
   qwen4-gsq-128k:
     # The name Strata reports upstream; clients ask for `qwen4-gsq-128k` and llama-swap rewrites
     # it to this.
@@ -128,11 +132,13 @@ models:
       - HOME=/tmp
       - STRATA_COMPONENTS_DIR=/opt/llama/strata-v0.2.29/components
       - STRATA_ENGINE_BACKEND=cuda
-      # BW_Q4 "FAST" mode. The engine must be the -DQ4LITE_BW_Q4=ON build; on the stock 0.1.77
-      # component this variable hits the "built without" branch and is ignored silently.
-      # Add STRATA_NV_Q4_EXACT=1 for byte-identical-to-stock output (slower: +4.5 % prefill
-      # instead of +17.8 %).
+      # BW_Q4 "EXACT" mode: bandwidth-optimised expert layout, output byte-identical to stock
+      # 0.1.77, 91.1 % of the experts on the card. The engine must be the -DQ4LITE_BW_Q4=ON
+      # build; on the stock 0.1.77 component STRATA_NV_Q4 hits the "built without" branch and is
+      # ignored silently. Drop STRATA_NV_Q4_EXACT=1 for "FAST": +17.8 % prefill, 88.6 % experts,
+      # numerics that are not bit-reproducible.
       - STRATA_NV_Q4=1
+      - STRATA_NV_Q4_EXACT=1
     cmd: >-
       /opt/llama/strata-v0.2.29/control/bin/strata
       serve
