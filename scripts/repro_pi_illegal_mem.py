@@ -151,11 +151,19 @@ def tool_result_for(i, text_tokens):
 
 # ---------------------------------------------------------------- http plumbing
 
-def post_stream(base, key, payload, timeout):
-    """POST one streaming chat completion. Returns (text, usage, ok, err, ttft)."""
-    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+def auth_headers(key, accept=None):
+    """The request headers; the gateway's token, when one is configured, goes in Authorization."""
+    headers = {"Content-Type": "application/json"}
+    if accept:
+        headers["Accept"] = accept
     if key:
         headers["Authorization"] = "Bearer " + key
+    return headers
+
+
+def post_stream(base, key, payload, timeout):
+    """POST one streaming chat completion. Returns (text, usage, ok, err, ttft)."""
+    headers = auth_headers(key, "text/event-stream")
     req = urllib.request.Request(base.rstrip("/") + "/v1/chat/completions",
                                 data=json.dumps(payload).encode(),
                                 headers=headers, method="POST")
@@ -204,9 +212,7 @@ def post_stream(base, key, payload, timeout):
 def health_probe(base, key):
     payload = {"model": MODEL, "messages": [{"role": "user", "content": "Reply with OK only."}],
                "max_tokens": 8, "temperature": 0.0, "stream": False}
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = "Bearer " + key
+    headers = auth_headers(key)
     req = urllib.request.Request(base.rstrip("/") + "/v1/chat/completions",
                                 data=json.dumps(payload).encode(), headers=headers, method="POST")
     try:

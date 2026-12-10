@@ -24,3 +24,7 @@ models-cache/
 .idea/
 *.swp
 .DS_Store
+
+# python bytecode from the helper scripts
+__pycache__/
+*.pyc

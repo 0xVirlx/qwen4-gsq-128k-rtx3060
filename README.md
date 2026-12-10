@@ -44,7 +44,7 @@ tables, including the rejected arms: [`benchmarks/results.md`](benchmarks/result
 | Expert residency | **83.4 %** of expert bytes in VRAM — 71.6 % before `--kv q4_0` + `--vision-reserve-mib 380` |
 | Output | reproducible greedy output on code/JSON/math |
 | KV cache | `q4_0`, 0.70 GiB at 131072 tokens (was 1.00 GiB with `k8v4`) |
-| Worst-case VRAM free | **938 MiB** NVML minimum under c=4 and at a 130,592-token request |
+| Worst-case VRAM free | **935 MiB** NVML minimum on the deployed patched binary (938 MiB on the unpatched route), under c=4 and at a 130,592-token request |
 | Long-context recall | needle `ZX-4471-QQ` recovered at 108,855 tokens, 935 tok/s prefill |
 | Tools | 7/7 gates: stream + non-stream tool calls, `tool` role round-trip, code/JSON quality |
 | Stability | zero CUDA faults across every elastic-KV boundary and a real 38 k-token `pi` session (patched engine, §18) |
@@ -67,11 +67,16 @@ shared 4k system prompt.
 | Baseline `llama.cpp`, `-ub 128` | `llama.cpp`, `--moe-cache-mib 4400`, `--op-offload` | BF16 n-gram, 38.15 GiB | 284.2 | 42.1 | 32.6 | 332 MiB |
 | Tuned `llama.cpp`, `-ub 512` | same, ubatch raised | BF16 n-gram, 38.15 GiB | 417.5 | 42.7 | 44.4 | 406 MiB |
 | Tuned `llama.cpp` + `engram-IQ4_NL` | same | **`engram-IQ4_NL`, 10.7 GiB** | 440.8 | **56.4** | 46.4 | 418 MiB |
-| **Shipped: Strata v0.2.29, patched q4-lite** | Strata, `--kv q4_0`, `--vision-reserve-mib 380`, `chunks_for()` page alignment (§18) | `engram-IQ4_NL` | 957.3 | 62.7 | 36.9 | 935 MiB |
+| **Shipped: Strata v0.2.29, patched q4-lite** | Strata, `--kv q4_0`, `--vision-reserve-mib 380`, `chunks_for()` page alignment (§18) | `engram-IQ4_NL` | 957.3 † | 62.7 † | 36.9 † | 935 MiB |
 | ~~0.1.78 `EXACT`~~ (measured, **pulled**) | Strata 0.1.78, `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`, same flags | `engram-IQ4_NL` | 993.8 | ~60 | 37.2 | 421.7 MiB |
 | ~~0.1.78 `FAST`~~ (measured, **pulled**) | same binary, `STRATA_NV_Q4=1` only | `engram-IQ4_NL` | 1120.0 | 60.7 | **40.8** | 373.7 MiB |
 | 1M fallback: `llama.cpp` | `-ub 16 --no-op-offload --moe-cache-mib 448` | `engram-IQ4_NL` | 53 (4k) | **39.9** | — | 52–56 MiB |
 | 1M from Strata (rejected) | `--max-ctx 1048576 --parallel 1` | `engram-IQ4_NL` | 541.8 (812k prompt) | 34.75 | — | 928 MiB |
+
+† Throughput measured on the stock-route wave-4A tuning stage (§9 `FINAL` in
+[`benchmarks/results.md`](benchmarks/results.md)); the page-align patch changes only how many KV chunks
+`chunks_for()` maps, not prefill, decode or output. The **935 MiB** headroom is the patched binary's
+live state under load (§18).
 
 Four separate wins, in the order they were found:
 
@@ -118,12 +123,12 @@ All of these figures stay in the raw data; none is hidden.
               ┌───────────────────────────────┴───────────────────────────────┐
               │                                                               │
    qwen4-gsq-128k  (resident, ttl: 0, preloaded)                qwen4-gsq-1m  (ttl: 300)
-   Strata v0.2.29 / strata-q4-lite 0.1.77 (stock)               llama.cpp (qwen4exp extensions)
+   Strata v0.2.29 / strata-q4-lite 0.1.77 (patched)             llama.cpp (qwen4exp extensions)
    4 slots × 131072, --parallel 4                              1 slot × 1048576
    --kv q4_0, --vision-reserve-mib 380                          -ub 16 --no-op-offload
    no STRATA_NV_Q4                                              --moe-cache-mib 448
    83.4 % experts in VRAM, 951 tok/s prefill                    load ~52 s, 52–56 MiB free
-   938 MiB free under c=4                                       proxy → 127.0.0.1:8128
+   935 MiB free under c=4                                       proxy → 127.0.0.1:8128
    proxy → 127.0.0.1:8140
 ```
 
@@ -142,7 +147,8 @@ Configs in this repo:
 * [`config/llama-swap.yaml`](config/llama-swap.yaml) — the gateway, both profiles.
 * [`config/strata-compact-128k.json`](config/strata-compact-128k.json) — the Strata run config the
   128k profile points at. It carries the two tuning flags *and* the `exe` line, which points at the
-  stock 0.1.77 component that ships inside `v0.2.29`.
+  patched `strata-q4-lite` (`/opt/llama/strata-v0.2.29-kvfix/`, i.e. the 0.1.77 component rebuilt with
+  the one-line `chunks_for()` fix of [§18](benchmarks/results.md)).
 * [`docker/docker-compose.yml.example`](docker/docker-compose.yml.example) — the four bind mounts,
   one reserved GPU, loopback port.
 
@@ -388,8 +394,11 @@ cat Qwen4-35B-A3B-engram-IQ4_NL.gguf_file.0{1,2,3} > Qwen4-35B-A3B-engram-IQ4_NL
 # Strata v0.2.29 control wrapper (drives whichever engine binary the run config names)
 /opt/llama/strata-v0.2.29/control/bin/strata --version
 
-# the engine the 128k profile actually runs (stock component, nothing to build)
+# the stock 0.1.77 component v0.2.29 ships (reference; the deployed profile runs the patched rebuild)
 /opt/llama/strata-v0.2.29/components/shapes/q4_lite/engine/0.1.77-linux-x86_64-cuda-cuda12/strata-q4-lite --version   # 0.1.77
+
+# the patched rebuild the 128k profile actually runs (0.1.77 + the one-line chunks_for() fix, §18)
+/opt/llama/strata-v0.2.29-kvfix/strata-q4-lite --version   # 0.1.77
 
 # the optional 0.1.78 rebuild, if you reproduced the A/B (or the fault)
 /opt/llama/strata-bwq4-sm86/strata-q4-lite --version      # 0.1.78
@@ -410,7 +419,7 @@ cmake --build build --config Release -j
 > Building this gets you +4.5 % prefill and a CUDA fault on real agent traffic (§17 of
 > [`benchmarks/results.md`](benchmarks/results.md)). It is here so the A/B is reproducible and so the
 > fault is reproducible, not as a recommendation. The shipped `config/strata-compact-128k.json`
-> points `exe` at the stock 0.1.77 component.
+> points `exe` at the patched 0.1.77 rebuild (`strata-v0.2.29-kvfix`), never at this one.
 
 ```bash
 git clone https://github.com/Niko1221/Strata && cd Strata
@@ -438,9 +447,9 @@ Then select the mode through the gateway's `env`, not through the binary:
 
 | Env | Mode | Status |
 |---|---|---|
-| *(unset)* | stock path | **what ships**: on the 0.1.77 component this is the only mode it has; on the 0.1.78 binary it is the 0.1.77 behaviour, for A/B runs |
-| `STRATA_NV_Q4=1` `STRATA_NV_Q4_EXACT=1` | `EXACT` | measured only: 91.1 % experts, byte-identical to 0.1.77, +4.5 % prefill, **pulled for the CUDA fault in §17** |
-| `STRATA_NV_Q4=1` | `FAST` | measured only: +17.8 % prefill and 88.6 % experts, numerics not bit-reproducible, **pulled for the same reason** |
+| *(unset)* | stock path | **what is deployed**: on the 0.1.77 component this is the only mode it has; on the 0.1.78 binary it is the 0.1.77 behaviour, for A/B runs |
+| `STRATA_NV_Q4=1` `STRATA_NV_Q4_EXACT=1` | `EXACT` (**optional, not deployed**) | measured only: 91.1 % experts, byte-identical to 0.1.77, +4.5 % prefill, 419 MiB free, **pulled for the CUDA fault in §17** — a boundary-free binary: pull only on a card with more headroom |
+| `STRATA_NV_Q4=1` | `FAST` (**optional, not deployed**) | measured only: +17.8 % prefill and 88.6 % experts, numerics not bit-reproducible, **pulled for the same reason** |
 
 ### 3. Strata run config
 
@@ -461,6 +470,35 @@ The two flags that matter, and why:
 
 `--vram-reserve-mib`, `--vram-budget`, `--vram-cap-mib`, `--expert-frac` and `--expert-order` are
 accepted and **ignored** by this build; only `--vision-reserve-mib` moves the split.
+
+#### `--ssd-experts` and `--no-prefill-borrow` are not flags of this engine
+
+Both are real, and both belong to Strata's **GGUF** engine (`strata generate`,
+`engine/src/program/generate.cpp`) — *not* to `strata-q4-lite`, which parses its own arguments
+(`engine/src/q4lite/q4_main.cpp`) and rejects them with `unknown option`. Do not add them to
+`config/strata-compact-128k.json`.
+
+| Flag | What it does in `strata generate` |
+|---|---|
+| `--ssd-experts` (`generate.cpp:4481`) | First-class `GPU + SSD` Only mode. Allocates **0** multi-GB host expert arena — only a bounded pinned DMA bounce/prefetch ring — and forces the file tier to unbuffered reads (`set_unbuffered(0, …)`, `generate.cpp:9478`, `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`, 0 swap). Identical to `--ram-experts-gb 0` / `--resident-budget-gib 0`. |
+| `--no-prefill-borrow` (`generate.cpp:4253`) | The prompt path normally *borrows* the top expert-cache slots for its buffers and refills them after the prefill (default). With this flag each stage instead reserves its own prompt buffers for the whole session (`pf_borrow = false`, `generate.cpp:7419`), and the prefill-yield sub-pieces stop lending experts to concurrently decoding slots (`prefill_yield.hpp:58`). Costs VRAM, buys a predictable TTFT. |
+
+For reference, Control picks them automatically when the host is too small to hold the expert
+complement (`terminal/strata_control/gpu_fit.py:654` `--ssd-experts --ram-experts-gb 0` when available
+RAM < 8 GB; `:634` `--expert-cache 0 --no-prefill-borrow` when no expert satisfies the cache).
+
+**The equivalents on this engine.** `strata-q4-lite` already has an SSD tier, configured by numbers
+instead of by a flag: `--ram-budget-mib N` (`q4_main.cpp:182` → `ElasticOptions.ram_budget_bytes`,
+`q4_elastic.hpp:43`) is the pinned RAM the expert tier may hold — the coldest experts beyond it stay
+in the `.strata` file and are read into a pinned ring when a layer selects them. `0` means no limit
+(every expert not on the card is in pinned RAM); the default `-1` is *auto*: physical RAM minus
+`--ram-reserve-mib` (2048 MiB by default). `--ring-slots` (`:188`) sizes that pinned ring (default
+1024 slots, each one expert slab ≤ 1.7 MB).
+
+On the 15 GB host here, the auto budget already covers the whole expert overflow, so the drive is not
+on the decode path. **On a host with less host RAM, or with a quant whose overflow exceeds it**, that
+is the knob to turn — set `--ram-budget-mib` to the arena you can really keep pinned and leave
+`--ring-slots` at its default, so the coldest experts stream instead of the engine OOM-pinning.
 
 **Without the vision tower**, `Qwen4-35B-A3B-Vision.strata` is optional but the `--vision` entry in
 `args` is not: remove it, or the engine fails on a path that does not exist. Then re-tune
@@ -506,7 +544,8 @@ nvidia-smi --query-gpu=memory.used,memory.free --format=csv
 ```
 
 Pass criteria: the alias resolves to the 128k profile, the answer is coherent, and free VRAM sits near
-**938 MiB** with the 4-slot profile loaded (the stock 0.1.77 engine). Well below that, the profile is
+**935 MiB** with the 4-slot profile loaded (the patched 0.1.77 binary; 938 MiB on the unpatched
+route). Well below that, the profile is
 over budget — raise `--vision-reserve-mib` by 128 and restart. A 0.1.78 `EXACT` build would read
 **422 MiB** here, and that is exactly the margin whose absence turns the elastic KV into an
 expert-arena remap on every growth (§17).

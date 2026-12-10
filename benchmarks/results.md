@@ -721,10 +721,10 @@ The kernel log for the 7 281 request (the boundary immediately before it had alr
 context, so the fault surfaces at the first synchronising call):
 
 ```
-Dec 10 15:34:12 skynet kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=218318, name=strata-q4-lite,
+Dec 10 15:34:12 host kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=218318, name=strata-q4-lite,
   channel 0x00000002, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_2
   faulted @ 0x3_02200000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
-Dec 10 15:36:09 skynet kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=219282, name=strata-q4-lite,
+Dec 10 15:36:09 host kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=219282, name=strata-q4-lite,
   channel 0x00000002, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_8
   faulted @ 0x3_02600000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
 ```
