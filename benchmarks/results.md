@@ -8,7 +8,8 @@ Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (MoE, 3B active, arch tag `qwen4exp`), PLE/engram 
 Two dates, two engines. Waves 1–4A (§1–§15) were measured on **2026-12-09** on the stock
 `strata-q4-lite` **0.1.77**. Waves 5A/5B (§10, §16) were measured on **2026-12-10**, after
 rebuilding the same engine source as **0.1.78 with `-DQ4LITE_BW_Q4=ON`** and A/B-ing it against the
-stock binary on the identical production profile. The shipped profile is the winner of that A/B.
+stock binary on the identical production profile. §17 is what happened when that rebuild met real
+agent traffic: it faults, and **0.1.77 is the shipped engine**.
 
 ## Method
 
@@ -463,3 +464,154 @@ Verification after the promote, in the deployed container: the engine starts fro
 with `libcudart.so.12` resolved through `RUNPATH=$ORIGIN`, reports `0.1.78` and
 `vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1`, is up in 22 s, and serves chat through the
 gateway. §12 carries the end-to-end request measured that way.
+
+---
+
+## 17. Negative result: the 0.1.78 engine faults on real agent traffic, and 0.1.77 is what ships
+
+§16 measured the 0.1.78 `Q4LITE_BW_Q4=ON` rebuild on the benchmark harness and promoted a mode. This
+section is the reason that rebuild is **not** deployed. It is the only place in this document where a
+number is irrelevant and a log line is the result.
+
+### What the user saw
+
+```
+Error: forward: logits D2H: an illegal memory access was encountered
+```
+
+from a normal coding session through **Pi**, an agent CLI: one conversation, a long system prompt,
+nine tool schemas, ten turns in a row, each request carrying the whole history (prefix-cache reuse),
+answers of 600–3800 tokens, some of them `tool_calls` followed by `role: tool` results. Nothing
+exotic, no concurrency, no long-context test — an agent doing its job.
+
+The client does not see a crash. `llama-swap` answers **HTTP 200 with an empty stream** while the
+engine dies and is restarted behind it (~40 s), so the session simply stops producing tokens.
+
+### The kernel log (`journalctl -k`), captured before anything was restarted
+
+(hostname elided)
+
+```
+Dec 10 09:40:23 <host> kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=189740, name=strata-q4-lite,
+  channel 0x00000004, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_2
+  faulted @ 0x3_02600000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
+Dec 10 09:53:49 <host> kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=190636, name=strata-q4-lite,
+  channel 0x00000002, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_2
+  faulted @ 0x3_02c00000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
+```
+
+Read it literally:
+
+* `ENGINE GRAPHICS` / `GPC1 GPCCLIENT_T1_2` — a **shader** wrote, not the copy engine.
+* `FAULT_PDE` — the page-directory entry does not exist: the address was **never mapped**.
+* `ACCESS_TYPE_VIRT_WRITE` — the faulting access is a **write**.
+* `0x302600000` / `0x302c00000` = **12.02 / 12.03 GiB**, i.e. 38 and 44 MiB *past the top* of a
+  12288 MiB card, 6 MiB apart. Something computed an offset beyond the end of its allocation.
+* `name=strata-q4-lite` — the 0.1.78 binary. Count over 24 h: exactly these two, both with 0.1.78
+  loaded, both inside the first ten minutes of the first Pi session of the day. The stock 0.1.77
+  engine in the same container had run 6.5 h and every gate in §5–§12 without one.
+
+### The engine log, and what precedes the fault
+
+`/tmp/strata-compact-128k.engine.log` inside the container is append-only across restarts, so it
+covers both engines. Every fault is preceded by an elastic-KV growth line:
+
+```
+q4lite elastic: KV grows to 32689 cells (0 chunks from free card memory, 10 taken from the experts)
+q4lite elastic: KV grows to 36409 cells (0 chunks from free card memory, 20 taken from the experts)
+[strata] 2026-12-10 09:53:49 native ERR forward: logits D2H: an illegal memory access was encountered
+```
+
+**Every** growth line of the 0.1.78 era reads `0 chunks from free card memory, N taken from the
+experts`. To be precise about what that does and does not mean: the *stock* 0.1.77 engine under the
+same traffic prints exactly the same thing (321 such lines in the A/B run below), so the elastic steal
+is not new and is not by itself the bug. What it establishes is that the elastic path — take 2 MiB
+chunks out of the tail of the **live expert arena**, copy the evicted experts to pinned RAM, repoint
+their slab-table entries, unmap, remap under the KV (`q4_elastic.hpp`, `q4_kv_elastic.cu`) — is on the
+critical path of every growing conversation on this card, in both engines.
+
+Two things are different in the 0.1.78 build, and they are why the fault is there and not here:
+
+* `EXACT` packs 91.1 % of the experts onto the card and halves the mixers arena to 596.5 MiB, which
+  is where the 938 → **421.7 MiB** NVML margin went (§16). Measured idle, with nothing in flight:
+  `free 421.7 MiB / 12288.0 MiB`.
+* The BW_Q4-only prefill stager (`q4_bw.hpp`: `host_stage_on`, lossless, therefore on in `EXACT`)
+  lazily `cudaMalloc`s **2 × 256 MiB** on the first ≥64-token prefill, out of whatever
+  `cudaMemGetInfo` reports at that moment. The engine log confirms it took the full 512 MiB
+  (`async prefill host-expert DMA stager ready (2 x 256 MiB VRAM)`). After that the margin is gone
+  for the rest of the process.
+
+So the fault is not "the model was too long": it is a shader writing past a mapping that the elastic
+remap owns, in the one build where that remap happens with no slack left on the card. What is
+*proven* is the A/B — 0.1.78 faults on real traffic, stock 0.1.77 does not, on the same profile, the
+same weights, the same card and the same client. What is *not* proven is which kernel writes: pinning
+that needs `compute-sanitizer` under the real workload, because the engine reports the fault at the
+first synchronising call, several kernels after the write.
+
+### Why the error says `logits D2H`
+
+Because that is where CUDA reports it, not where it happens. `forward: logits D2H` is the engine's
+label for the *first host-synchronising call after the forward pass*
+(`engine/src/q4lite/q4_engine.cu:1992`, `:2084`, `:2204`:
+`cudaMemcpyAsync(logits->data(), I.lg, …, cudaMemcpyDeviceToHost, s)`). CUDA errors are sticky and
+asynchronous: the kernel that wrote out of bounds failed silently, and the next copy that
+synchronises reports the poisoned context. The kernel name in the log is a symptom.
+
+### The request that triggered it
+
+From the `llama-swap` metrics store, Pi's second conversation that morning — one conversation, tokens
+in/out:
+
+| time | in | out | wall | |
+|---|---|---|---|---|
+| 09:45:58 | 11181 | 57 | 31.8 s | |
+| 09:46:55 | 11280 | 628 | 12.6 s | |
+| 09:47:18 | 17871 | 544 | 15.6 s | |
+| 09:47:43 | 19791 | 1356 | 23.7 s | |
+| 09:48:47 | 23473 | 1176 | 22.2 s | |
+| 09:49:28 | 27201 | 1250 | 23.3 s | |
+| 09:50:47 | 29458 | 2720 | 77.7 s | |
+| 09:52:33 | 33809 | 3779 | 63.6 s | |
+| 09:53:09 | 37931 | 2124 | 35.2 s | |
+| 09:53:49 | **0** | **0** | 35.6 s | **dies here** — 200, empty stream |
+
+The first session died the same way right after a 18484-token turn. So: prefix reused, context
+growing ~2–4 k tokens per turn, and the fault lands around 40 k tokens, mid-request.
+
+### Reproducer, and what it did and did not reproduce
+
+`scripts/repro_pi_illegal_mem.py` (in this repo) replays that shape:
+a ~10 k-token agent system prompt, nine tool schemas, consecutive turns of one conversation whose
+assistant messages carry `tool_calls` and whose history carries `role: tool` results of Pi-sized
+output, streaming, `temperature 0`, 4 slots, c = 1/2/4. Three independent detectors, because the HTTP
+layer lies: the Xid counter from `journalctl -k`, `illegal memory access` in the container engine
+log, and a stream that ends without `[DONE]`. NVML free VRAM is sampled every 0.5 s.
+
+| Arm | Shape | Result |
+|---|---|---|
+| 0.1.78 `EXACT` | c=2, 10 turns, 20 requests, prompts to **78,620** tokens, 17.5 min | no fault, VRAM floor 417.7 MiB |
+| 0.1.78 `EXACT` | c=1, 7 turns, long generations | no fault, VRAM floor 417.7 MiB |
+| **0.1.77 stock** | c=4, 2 passes × 8 turns = **64 requests**, prompts to **63,027** tokens, 23 min per pass | **no fault**, VRAM floor 933.7 MiB, health OK after every pass |
+
+Honest reading: **the reproducer does not reproduce the fault on demand.** 785 k tokens of synthetic
+Pi-shaped traffic at up to 78 k-token prompts did not fault, while 40 k tokens of real Pi traffic did,
+twice. The correlation that survives is the elastic growth with zero free card memory (the same
+`KV grows to 36409 cells (0 chunks from free card memory, 20 taken from the experts)` line appears
+immediately before both real faults and is emitted hundreds of times in a synthetic run without one),
+which is consistent with a narrow race or a specific slab-boundary case in the remap rather than with
+a threshold you can cross by asking for a longer prompt. Reproducing it deterministically needs
+`compute-sanitizer` on the real traffic — the next step, and the thing to attach to an upstream
+report. What the reproducer *does* establish is the A/B: the stock engine absorbs identical traffic
+at 4× the concurrency with a 938 MiB margin and no faults.
+
+### Decision
+
+0.1.78 `Q4LITE_BW_Q4=ON` is pulled from production. The 128k profile runs the stock 0.1.77 component
+shipped with `v0.2.29`, `STRATA_NV_Q4` is unset, and `config/strata-compact-128k.json` points `exe`
+at the 0.1.77 binary again. Rollback was two files and a container restart; the +4.5 % prefill at 2k
+(§16) is not worth an engine that dies in the middle of a session and leaves the card poisoned until
+it is restarted.
+
+If you want the fault for an upstream report: build 0.1.78 as in the README, point `exe` at it, set
+`STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`, and drive it with a real agent CLI rather than a
+benchmark.

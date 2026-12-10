@@ -3,17 +3,21 @@
 #
 # Two profiles, one card:
 #
-#   qwen4-gsq-128k   4 slots x 131072 ctx, served by Strata v0.2.29 with our own strata-q4-lite
-#                    0.1.78 build (-DQ4LITE_BW_Q4=ON, libcudart.so.12 + RUNPATH=$ORIGIN bundled,
-#                    STRATA_NV_Q4=1 + STRATA_NV_Q4_EXACT=1 = BW_Q4 "EXACT" mode, output
-#                    bit-identical to stock 0.1.77).
-#                    preloaded at startup, ttl 0, 91.1 % of the expert bytes on the card,
-#                    993.8 tok/s prefill at 2k / 964.6 at 16k / 925.9 at 130592 tok,
-#                    ~60 tok/s decode (56.7 at 2k on one run, 60.1 at 16k),
-#                    37.2 tok/s aggregate at concurrency 4,
-#                    421.7 MiB NVML free under load (a fixed reservation: identical at c=4,
-#                    at 4 x 23k concurrent and at a 130k-token request).
-#                    See benchmarks/results.md sections 12, 13 and 16.
+#   qwen4-gsq-128k   4 slots x 131072 ctx, served by Strata v0.2.29 with its stock
+#                    strata-q4-lite **0.1.77** component. No STRATA_NV_Q4: that variable only
+#                    exists in a -DQ4LITE_BW_Q4=ON build and 0.1.77 was not built with it.
+#                    preloaded at startup, ttl 0, 83.4 % of the expert bytes on the card,
+#                    951.0 tok/s prefill at 2k / 955.5 at 16k / 912.8 at 130592 tok,
+#                    ~61.6 tok/s decode, 36.7 tok/s aggregate at concurrency 4,
+#                    938 MiB NVML free under load.
+#                    See benchmarks/results.md sections 12, 13 and 17.
+#
+#                    DO NOT DEPLOY THE 0.1.78 BW_Q4 ENGINE. It is +4.5 % prefill and it dies on
+#                    real multi-turn agent traffic: `forward: logits D2H: an illegal memory
+#                    access was encountered` (Xid 31, MMU fault, ACCESS_TYPE_VIRT_WRITE) twice
+#                    inside 14 minutes of a normal agent coding session, and the card stays poisoned until
+#                    the engine is restarted. benchmarks/results.md section 17 has the log lines,
+#                    the request that triggered it and the reason 0.1.77 does not hit it.
 #
 #   qwen4-gsq-1m     1 slot x 1048576 ctx, served by llama.cpp with the qwen4exp extensions,
 #                    -ub 16 --no-op-offload --moe-cache-mib 448, loads in ~52 s.
@@ -86,32 +90,30 @@ models:
 
   # ------------------------------------------------------------------ 128k, 4 slots, Strata
   # Strata v0.2.29 wraps its own engine behind an OpenAI-compatible server on :8140. llama-swap
-  # proxies to it; it does not launch llama.cpp for this profile. The engine binary is our own
-  # 0.1.78 build, named by `exe` in the Strata run config (config/strata-compact-128k.json) — the
-  # published 0.1.77 component cannot honour STRATA_NV_Q4 at all, because it was compiled without
-  # -DQ4LITE_BW_Q4=ON.
+  # proxies to it; it does not launch llama.cpp for this profile. The engine binary is named by
+  # `exe` in the Strata run config (config/strata-compact-128k.json) and is the stock 0.1.77
+  # component that ships with v0.2.29.
   #
-  # Measured (benchmarks/results.md 12/13/16), stock 0.1.77 -> 0.1.78 BW_Q4 "EXACT":
-  #   prefill      951.0 -> 993.8 tok/s at 2k   (+4.5 %)
-  #                955.5 -> 964.6 tok/s at 16k  (+1.0 %)
-  #                912.8 -> 925.9 tok/s at 130592 tok, 0 OOM
-  #   decode       61.6 -> ~60 tok/s single-stream (56.7 at 2k on a single run, 60.1 at 16k)
-  #   c=4 agg      36.7 -> 37.2 tok/s, c=4 TTFT median 11.07 -> 10.95 s
-  #   experts      83.4 % -> 91.1 % on the card (88.6 % in "FAST", without the _EXACT variable)
-  #   output       byte-identical to stock 0.1.77 on the greedy 200-token sha256 gate, code,
-  #                JSON and math; "FAST" diverges at ~token 10
-  #   NVML free    937.7 -> 421.7 MiB: what the 91.1 % costs ("FAST" sits at 373.7 MiB)
+  # Measured (benchmarks/results.md 12, 13 and 17), stock 0.1.77:
+  #   prefill      951.0 tok/s at 2k, 955.5 at 16k, 912.8 at 130592 tok, 0 OOM
+  #   decode       61.6 tok/s single-stream, 36.7 tok/s aggregate at c=4 (TTFT median 11.07 s)
+  #   experts      83.4 % on the card, 938 MiB NVML free under load
   #   recall       needle ZX-4471-QQ at 108855 tok PASS, 935.0 tok/s prefill
   #   gates        S2 7/7 PASS (stream + non-stream tool calls, tool role round-trip, c=4,
   #                code/JSON quality, container compat)
+  #   stability    real multi-turn agent traffic, zero CUDA faults
   # Tools work in both stream and non-stream modes, and multi-turn `tool` role messages
   # round-trip correctly.
+  #
+  # The 0.1.78 rebuilt engine with STRATA_NV_Q4=1 (+STRATA_NV_Q4_EXACT=1) is +4.5 % prefill and
+  # 91.1 % expert residency, and it is pulled: it raised `forward: logits D2H: an illegal memory
+  # access was encountered` on real multi-turn Pi traffic and poisoned the card until restart.
+  # Section 17 of benchmarks/results.md documents it. Keep this profile on 0.1.77.
   #
   # The tuned engine flags live in the Strata run config, mirrored in this repo as
   # config/strata-compact-128k.json:
   #   --kv q4_0                 0.70 GiB of KV at 131072 instead of 1.00 GiB (k8v4)
   #   --vision-reserve-mib 380  expert floor = 640 + 380 = 1020 MiB kept free of experts
-  # 421.7 MiB of the margin is all that is left: no fifth slot, no larger KV.
   qwen4-gsq-128k:
     # The name Strata reports upstream; clients ask for `qwen4-gsq-128k` and llama-swap rewrites
     # it to this.
@@ -132,13 +134,10 @@ models:
       - HOME=/tmp
       - STRATA_COMPONENTS_DIR=/opt/llama/strata-v0.2.29/components
       - STRATA_ENGINE_BACKEND=cuda
-      # BW_Q4 "EXACT" mode: bandwidth-optimised expert layout, output byte-identical to stock
-      # 0.1.77, 91.1 % of the experts on the card. The engine must be the -DQ4LITE_BW_Q4=ON
-      # build; on the stock 0.1.77 component STRATA_NV_Q4 hits the "built without" branch and is
-      # ignored silently. Drop STRATA_NV_Q4_EXACT=1 for "FAST": +17.8 % prefill, 88.6 % experts,
-      # numerics that are not bit-reproducible.
-      - STRATA_NV_Q4=1
-      - STRATA_NV_Q4_EXACT=1
+      # No STRATA_NV_Q4 here on purpose. That variable turns on the BW_Q4 path of a
+      # -DQ4LITE_BW_Q4=ON build; the stock 0.1.77 component ignores it ("built without
+      # -DQ4LITE_BW_Q4=ON; running stock path") and the 0.1.78 build that honours it is pulled
+      # for the CUDA fault in benchmarks/results.md section 17.
     cmd: >-
       /opt/llama/strata-v0.2.29/control/bin/strata
       serve

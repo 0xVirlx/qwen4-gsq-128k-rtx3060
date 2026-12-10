@@ -1,24 +1,30 @@
 # qwen4-gsq-128k
 
-**994 tok/s prefill · 4 × 128K concurrent slots · 91.1 % of the expert bytes on the card · output bit-identical to stock · a 130,592-token request with 0 OOM · a 108,855-token needle recovered at 935 tok/s · 7/7 streaming tool-calling gates** — Qwen4-35B-A3B on a single RTX 3060 12 GB with 15 GB of host RAM.
+**951 tok/s prefill · 4 × 128K concurrent slots · 83.4 % of the expert bytes on the card · a 130,592-token request with 0 OOM · a 108,855-token needle recovered at 935 tok/s · 7/7 streaming tool-calling gates · zero CUDA faults on real agent traffic** — Qwen4-35B-A3B on a single RTX 3060 12 GB with 15 GB of host RAM.
 
 This is the recipe that is actually deployed, not a benchmark prototype: a hybrid `llama-swap`
-gateway in front of two engines. **Strata v0.2.29** — running our own `strata-q4-lite` **0.1.78**
-build, compiled with `-DQ4LITE_BW_Q4=ON` — serves the 4-slot 128K serving profile;
-**`llama.cpp`** serves the 1M long-context fallback. Both run on one consumer card with `q4_0` KV, an
-`engram-IQ4_NL` per-layer-embedding table, and 422 MiB of NVML headroom left under full concurrency.
+gateway in front of two engines. **Strata v0.2.29**, on its stock `strata-q4-lite` **0.1.77**
+component, serves the 4-slot 128K serving profile; **`llama.cpp`** serves the 1M long-context
+fallback. Both run on one consumer card with `q4_0` KV, an `engram-IQ4_NL` per-layer-embedding
+table, and 938 MiB of NVML headroom left under full concurrency.
 
-The engine is part of the recipe, not a detail: the stock 0.1.77 component was built without
-`Q4LITE_BW_Q4`, so `STRATA_NV_Q4` does nothing on it. Rebuilding the same source with the flag turns
-on a bandwidth-optimised prefetch path, and the switch inside 0.1.78 decides the numerics. The
-deployed default is **`EXACT`** (`STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`): 91.1 % of the experts
-on the card, +4.5 % prefill, and **output byte-identical to stock 0.1.77**. Dropping the `_EXACT`
-variable selects **`FAST`** — +17.8 % prefill, 88.6 % experts, numerics that are not
-bit-reproducible. §16 of [`benchmarks/results.md`](benchmarks/results.md) is the A/B.
+**Read §17 of [`benchmarks/results.md`](benchmarks/results.md) before you build anything else.** We
+did rebuild the same source as **0.1.78** with `-DQ4LITE_BW_Q4=ON`, it is +4.5 % prefill and 91.1 %
+of the experts on the card with byte-identical output, and **we pulled it**: on real multi-turn
+agent traffic it dies with
+
+```
+forward: logits D2H: an illegal memory access was encountered
+```
+
+which is a kernel writing past its allocation — the kernel log shows `Xid 31`, `MMU Fault`,
+`FAULT_PDE ACCESS_TYPE_VIRT_WRITE` from `strata-q4-lite`, twice in fourteen minutes, and the card
+stays poisoned until the engine restarts. The stock 0.1.77 engine took the same shape of traffic for
+6.5 h and passed every gate without a single fault. **Stability beats +4.5 % prefill**: the shipped profile is 0.1.77.
 
 Every number here was measured on the machine in [Hardware](#hardware): waves 1–4A on 2026-12-09 with
-the stock 0.1.77 engine, the engine A/B on 2026-12-10 with 0.1.78. Raw tables, including the
-rejected arms: [`benchmarks/results.md`](benchmarks/results.md).
+the stock 0.1.77 engine, the engine A/B on 2026-12-10 (which is also where the fault appeared). Raw
+tables, including the rejected arms: [`benchmarks/results.md`](benchmarks/results.md).
 
 ---
 
@@ -26,16 +32,17 @@ rejected arms: [`benchmarks/results.md`](benchmarks/results.md).
 
 | | |
 |---|---|
-| Serving profile | `qwen4-gsq-128k` — Strata v0.2.29 + `strata-q4-lite` **0.1.78** (`STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`, `EXACT`), `--parallel 4`, 4 × 131072 ctx, resident (`ttl: 0`) |
+| Serving profile | `qwen4-gsq-128k` — Strata v0.2.29 + the stock `strata-q4-lite` **0.1.77** component (no `STRATA_NV_Q4`), `--parallel 4`, 4 × 131072 ctx, resident (`ttl: 0`) |
 | Long-context fallback | `qwen4-gsq-1m` — `llama.cpp`, 1 × 1048576 ctx, `ttl: 300`, ~52 s to load |
-| Prefill | **993.8 tok/s** at 2k; **964.6 tok/s** at a 15,895-token prompt; 925.9 tok/s at 130,592 tokens |
-| Decode | ~60 tok/s single-stream (56.7 at 2k on one run, 60.1 at 16k); 37.2 tok/s aggregate at concurrency 4 |
-| Expert residency | **91.1 %** of expert bytes in VRAM (`88.6 %` in `FAST`) — up from 71.6 % |
-| Output | **byte-identical to stock 0.1.77** on greedy code/JSON/math and the 200-token sha256 gate; `FAST` diverges at ~token 10 |
+| Prefill | **951.0 tok/s** at 2k; **955.5 tok/s** at a 15,895-token prompt; 912.8 tok/s at 130,592 tokens |
+| Decode | **61.6 tok/s** single-stream; 36.7 tok/s aggregate at concurrency 4 (TTFT median 11.07 s) |
+| Expert residency | **83.4 %** of expert bytes in VRAM — 71.6 % before `--kv q4_0` + `--vision-reserve-mib 380` |
+| Output | reproducible greedy output on code/JSON/math |
 | KV cache | `q4_0`, 0.70 GiB at 131072 tokens (was 1.00 GiB with `k8v4`) |
-| Worst-case VRAM free | **421.7 MiB** NVML minimum — identical at c=4, at 4 × 23k concurrent and at a 130,592-token request (`FAST` sits at 373.7 MiB; after an interactive burst the elastic KV keeps its allocation, so the resident profile can read ~316 MiB) |
+| Worst-case VRAM free | **938 MiB** NVML minimum under c=4 and at a 130,592-token request |
 | Long-context recall | needle `ZX-4471-QQ` recovered at 108,855 tokens, 935 tok/s prefill |
 | Tools | 7/7 gates: stream + non-stream tool calls, `tool` role round-trip, code/JSON quality |
+| Stability | zero CUDA faults on multi-turn agent traffic (the 0.1.78 engine faults — §17) |
 | Host RAM | 15 GB, 0 B swap |
 
 The whole design comes out of one observation: on a 12 GB card the binding constraint is not
@@ -55,9 +62,9 @@ shared 4k system prompt.
 | Baseline `llama.cpp`, `-ub 128` | `llama.cpp`, `--moe-cache-mib 4400`, `--op-offload` | BF16 n-gram, 38.15 GiB | 284.2 | 42.1 | 32.6 | 332 MiB |
 | Tuned `llama.cpp`, `-ub 512` | same, ubatch raised | BF16 n-gram, 38.15 GiB | 417.5 | 42.7 | 44.4 | 406 MiB |
 | Tuned `llama.cpp` + `engram-IQ4_NL` | same | **`engram-IQ4_NL`, 10.7 GiB** | 440.8 | **56.4** | 46.4 | 418 MiB |
-| **Strata v0.2.29, stock 0.1.77** | Strata, `--kv q4_0`, `--vision-reserve-mib 380` | `engram-IQ4_NL` | 957.3 | 62.7 | 36.9 | 938 MiB |
-| **Shipped: engine 0.1.78, `Q4LITE_BW_Q4=ON`, `EXACT`** | Strata 0.1.78, `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`, same flags | `engram-IQ4_NL` | **993.8** | ~60 | 37.2 | **421.7 MiB** |
-| 0.1.78 `FAST` (opt-in, `_EXACT` unset) | same binary, `STRATA_NV_Q4=1` only | `engram-IQ4_NL` | 1120.0 | 60.7 | **40.8** | 373.7 MiB |
+| **Shipped: Strata v0.2.29, stock 0.1.77** | Strata, `--kv q4_0`, `--vision-reserve-mib 380` | `engram-IQ4_NL` | 957.3 | 62.7 | 36.9 | 938 MiB |
+| ~~0.1.78 `EXACT`~~ (measured, **pulled**) | Strata 0.1.78, `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`, same flags | `engram-IQ4_NL` | 993.8 | ~60 | 37.2 | 421.7 MiB |
+| ~~0.1.78 `FAST`~~ (measured, **pulled**) | same binary, `STRATA_NV_Q4=1` only | `engram-IQ4_NL` | 1120.0 | 60.7 | **40.8** | 373.7 MiB |
 | 1M fallback: `llama.cpp` | `-ub 16 --no-op-offload --moe-cache-mib 448` | `engram-IQ4_NL` | 53 (4k) | **39.9** | — | 52–56 MiB |
 | 1M from Strata (rejected) | `--max-ctx 1048576 --parallel 1` | `engram-IQ4_NL` | 541.8 (812k prompt) | 34.75 | — | 928 MiB |
 
@@ -71,24 +78,30 @@ Four separate wins, in the order they were found:
 3. **Strata's expert placement beats `llama.cpp`'s static sizing.** Two flags — `--kv q4_0` and
    `--vision-reserve-mib 380` — move 0.8 GiB of experts onto the card and leave 938 MiB of headroom
    where the `llama.cpp` arms had ~400.
-4. **Rebuilding the engine with `-DQ4LITE_BW_Q4=ON` buys expert residency, and the free-VRAM margin
-   pays for it.** The mixers state arena shrinks 1236.5 → 596.5 MiB, that room becomes experts
-   (83.4 → 91.1 % on the card) and the expert-prefetch path widens in `EXACT` mode: +4.5 % prefill at
-   2k, +1.0 % at 16k, decode flat, and **output byte-identical to stock**. `FAST` — drop
-   `STRATA_NV_Q4_EXACT=1` — goes to +17.8 % prefill at 2k, +17.1 % at 16k, +11.2 % aggregate at c=4
-   for 88.6 % residency, at the price of numerics that are not bit-reproducible. The bill for either
-   mode is the headroom: 937.7 → **421.7 MiB** in `EXACT` (373.7 in `FAST`) of NVML margin — a fixed
-   reservation, not a collapse, but thin enough that there is no room for a fifth slot or a larger
-   KV.
+4. **Rebuilding the engine with `-DQ4LITE_BW_Q4=ON` buys expert residency and a CUDA fault.**
+   The mixers state arena shrinks 1236.5 → 596.5 MiB and that room becomes experts (83.4 → 91.1 %
+   on the card), *and* the expert-prefetch path widens in `EXACT` mode: +4.5 % prefill at 2k, +1.0 %
+   at 16k, decode flat, output byte-identical to stock. `FAST` — drop `STRATA_NV_Q4_EXACT=1` — goes
+   to +17.8 % prefill at 2k, +17.1 % at 16k, +11.2 % aggregate at c=4 for 88.6 % residency, at the
+   price of numerics that are not bit-reproducible. The bill for either mode is the headroom:
+   937.7 → **421.7 MiB** in `EXACT` (373.7 in `FAST`) of NVML margin, a fixed reservation rather
+   than a collapse — and that margin turns out to be load-bearing. With 421 MiB free the elastic KV
+   never grows out of spare card memory: every growth in the engine log reads `KV grows to N cells
+   (0 chunks from free card memory, 20 taken from the experts)`, i.e. it carves 2 MiB chunks out of
+   the live expert arena on every step of a growing conversation (stock 0.1.77 does the same steal at
+   938 MiB free — what the 0.1.78 build adds is a different kernel set running around that remap with
+   no slack at all). On real multi-turn agent traffic that ends in `forward: logits D2H: an illegal
+   memory access was encountered` (Xid 31, `ACCESS_TYPE_VIRT_WRITE`) twice in fourteen minutes, with the
+   card poisoned until the engine restarts. **Not deployed.** §17 has the logs, the request and the
+   A/B against stock. The +4.5 % is real and it is not worth a dead engine.
 
 The one thing it does *not* win is concurrency on long shared prompts (32.2 tok/s aggregate in the
 **S1** throughput suite — the `c1`/`c2`/`c4`/`c1 long` scenarios described in
-[Method](benchmarks/results.md#method) — against 46.4 for `llama.cpp`). The 0.1.78 rebuild narrows
-that gap without closing it: 37.2 tok/s aggregate at c=4 against 36.7 for the stock engine, still
-under `llama.cpp`'s 46.4. `FAST` is the arm to pick if aggregate throughput matters more than
-reproducible output: 40.8 tok/s at c=4, **44.9 tok/s aggregate** on the short-request serving path
-this gateway actually serves. The serving-contract gates that accept or reject a profile are the
-separate **S2** suite. Both figures are in the raw data; neither is hidden.
+[Method](benchmarks/results.md#method) — against 46.4 for `llama.cpp`). The 0.1.78 rebuild narrowed
+that gap without closing it (37.2 tok/s aggregate at c=4 against 36.7 for the stock engine, still
+under `llama.cpp`'s 46.4) and is pulled anyway: an engine that faults is not 1 tok/s faster than
+anything. The serving-contract gates that accept or reject a profile are the separate **S2** suite.
+All of these figures stay in the raw data; none is hidden.
 
 ---
 
@@ -100,12 +113,12 @@ separate **S2** suite. Both figures are in the raw data; neither is hidden.
               ┌───────────────────────────────┴───────────────────────────────┐
               │                                                               │
    qwen4-gsq-128k  (resident, ttl: 0, preloaded)                qwen4-gsq-1m  (ttl: 300)
-   Strata v0.2.29 / strata-q4-lite 0.1.78 (BW_Q4)               llama.cpp (qwen4exp extensions)
+   Strata v0.2.29 / strata-q4-lite 0.1.77 (stock)               llama.cpp (qwen4exp extensions)
    4 slots × 131072, --parallel 4                              1 slot × 1048576
    --kv q4_0, --vision-reserve-mib 380                          -ub 16 --no-op-offload
-   STRATA_NV_Q4=1 + _EXACT=1                                    --moe-cache-mib 448
-   91.1 % experts in VRAM, 994 tok/s prefill                    load ~52 s, 52–56 MiB free
-   421.7 MiB free under c=4                                     proxy → 127.0.0.1:8128
+   no STRATA_NV_Q4                                              --moe-cache-mib 448
+   83.4 % experts in VRAM, 951 tok/s prefill                    load ~52 s, 52–56 MiB free
+   938 MiB free under c=4                                       proxy → 127.0.0.1:8128
    proxy → 127.0.0.1:8140
 ```
 
@@ -123,8 +136,8 @@ Configs in this repo:
 
 * [`config/llama-swap.yaml`](config/llama-swap.yaml) — the gateway, both profiles.
 * [`config/strata-compact-128k.json`](config/strata-compact-128k.json) — the Strata run config the
-  128k profile points at. It carries the two tuning flags *and* the `exe` line, which now points at
-  the bundled 0.1.78 binary.
+  128k profile points at. It carries the two tuning flags *and* the `exe` line, which points at the
+  stock 0.1.77 component that ships inside `v0.2.29`.
 * [`docker/docker-compose.yml.example`](docker/docker-compose.yml.example) — the four bind mounts,
   one reserved GPU, loopback port.
 
@@ -209,16 +222,16 @@ The measured host, for reference against your own numbers:
 
 The CPU is the hard ceiling on expert throughput: ~984 scattered `IQ2/IQ3` expert `GEMV`s per token
 are issued from host memory in the `llama.cpp` profiles. Strata's contribution is to stop paying
-that cost for 91.1 % of the expert bytes.
+that cost for 83.4 % of the expert bytes.
 
 ### Software
 
-* **NVIDIA driver with CUDA 12.4 support.** The Strata runtime used here is our own
-  `strata-q4-lite` **0.1.78** build (`cuda12`, `sm_86`), packaged exactly like the published
-  `0.1.77` component: `libcudart.so.12` next to the binary and `RUNPATH=$ORIGIN`. The stock 0.1.77
-  component still works as a fallback and as the A/B control — it just cannot honour
-  `STRATA_NV_Q4`, because it was compiled without `-DQ4LITE_BW_Q4=ON`. Either way the `llama.cpp`
-  binary has to match the CUDA major.
+* **NVIDIA driver with CUDA 12.4 support.** The Strata runtime used here is the stock
+  `strata-q4-lite` **0.1.77** component that ships inside `v0.2.29`
+  (`components/shapes/q4_lite/engine/0.1.77-linux-x86_64-cuda-cuda12/`), with `libcudart.so.12` next
+  to the binary and `RUNPATH=$ORIGIN`. The optional 0.1.78 rebuild is a different binary in a
+  different directory and is **not** what the shipped run config points at. Either way the
+  `llama.cpp` binary has to match the CUDA major.
 * **`llama-swap` v272 or newer** (`v280` at the time of writing) — the capacity router, `store`,
   `hooks.on_startup.preload` and `apiKeys` keys used below are from that line.
 * **A `llama.cpp` build with the `qwen4exp` extensions.** Upstream since commit `74e7f4465`
@@ -257,12 +270,11 @@ Strata packs, the Strata PLE table, the vision tower and the tokenizer pack;
 n-gram tables and the MTP patch. The `engram-IQ4_NL` table is a third repo
 (`inference-snaps/Qwen4-35B-A3B-GGUF-5GB`), shipped as three `.01`/`.02`/`.03` parts.
 
-**The engine that serves the shipped profile is not the published one.** It is built from the same
-source as the `strata-q4-lite` component (`github.com/Niko1221/Strata` @ `3c18849d`) with
-`-DQ4LITE_BW_Q4=ON -DQ4LITE_CUDA_ARCH=86`. That single flag is the difference between an engine that
-honours `STRATA_NV_Q4` and one that silently ignores it — the published 0.1.77 was compiled without
-it. Build commands in [Engines](#2-engines); the measured A/B against stock is §16 of
-[`benchmarks/results.md`](benchmarks/results.md).
+**The engine that serves the shipped profile is the published one.** `strata-q4-lite` 0.1.77, from
+the `strata-q4-lite-0.1.77` CUDA 12 runtime asset of `v0.2.29`; no build step, no flag. The 0.1.78
+variant below (`-DQ4LITE_BW_Q4=ON`, same source @ `3c18849d`) is documented because it was measured
+and because it is the fastest way to reproduce the CUDA fault in §17 of
+[`benchmarks/results.md`](benchmarks/results.md) — not because it should be deployed.
 
 ---
 
@@ -371,7 +383,10 @@ cat Qwen4-35B-A3B-engram-IQ4_NL.gguf_file.0{1,2,3} > Qwen4-35B-A3B-engram-IQ4_NL
 # Strata v0.2.29 control wrapper (drives whichever engine binary the run config names)
 /opt/llama/strata-v0.2.29/control/bin/strata --version
 
-# the engine itself, and the mode it was built with
+# the engine the 128k profile actually runs (stock component, nothing to build)
+/opt/llama/strata-v0.2.29/components/shapes/q4_lite/engine/0.1.77-linux-x86_64-cuda-cuda12/strata-q4-lite --version   # 0.1.77
+
+# the optional 0.1.78 rebuild, if you reproduced the A/B (or the fault)
 /opt/llama/strata-bwq4-sm86/strata-q4-lite --version      # 0.1.78
 readelf -d /opt/llama/strata-bwq4-sm86/strata-q4-lite | grep RUNPATH   # [$ORIGIN]
 ```
@@ -385,7 +400,12 @@ cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_NATIVE=ON
 cmake --build build --config Release -j
 ```
 
-#### The Strata engine build (0.1.78, `Q4LITE_BW_Q4=ON`)
+#### The optional Strata engine rebuild (0.1.78, `Q4LITE_BW_Q4=ON`) — measured, not deployed
+
+> Building this gets you +4.5 % prefill and a CUDA fault on real agent traffic (§17 of
+> [`benchmarks/results.md`](benchmarks/results.md)). It is here so the A/B is reproducible and so the
+> fault is reproducible, not as a recommendation. The shipped `config/strata-compact-128k.json`
+> points `exe` at the stock 0.1.77 component.
 
 ```bash
 git clone https://github.com/Niko1221/Strata && cd Strata
@@ -411,11 +431,11 @@ how the published component is packaged. Skip `patchelf` and the engine fails to
 
 Then select the mode through the gateway's `env`, not through the binary:
 
-| Env | Mode | Use |
+| Env | Mode | Status |
 |---|---|---|
-| `STRATA_NV_Q4=1` `STRATA_NV_Q4_EXACT=1` | `EXACT` | **the shipped default**: 91.1 % of the experts on the card, byte-identical to 0.1.77, +4.5 % prefill |
-| `STRATA_NV_Q4=1` | `FAST` | opt-in: +17.8 % prefill and 88.6 % experts, numerics not bit-reproducible |
-| *(unset)* | stock path | the 0.1.77 behaviour, for A/B runs |
+| *(unset)* | stock path | **what ships**: on the 0.1.77 component this is the only mode it has; on the 0.1.78 binary it is the 0.1.77 behaviour, for A/B runs |
+| `STRATA_NV_Q4=1` `STRATA_NV_Q4_EXACT=1` | `EXACT` | measured only: 91.1 % experts, byte-identical to 0.1.77, +4.5 % prefill, **pulled for the CUDA fault in §17** |
+| `STRATA_NV_Q4=1` | `FAST` | measured only: +17.8 % prefill and 88.6 % experts, numerics not bit-reproducible, **pulled for the same reason** |
 
 ### 3. Strata run config
 
@@ -480,10 +500,11 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 nvidia-smi --query-gpu=memory.used,memory.free --format=csv
 ```
 
-Pass criteria: the alias resolves to the 128k profile, the answer is coherent, and free VRAM sits
-near **422 MiB** with the 4-slot profile loaded (**374 MiB** in `FAST`, **938 MiB** if you are still
-on the stock 0.1.77 engine). Well below that, the engine is over budget — raise
-`--vision-reserve-mib` by 128 and restart the profile.
+Pass criteria: the alias resolves to the 128k profile, the answer is coherent, and free VRAM sits near
+**938 MiB** with the 4-slot profile loaded (the stock 0.1.77 engine). Well below that, the profile is
+over budget — raise `--vision-reserve-mib` by 128 and restart. A 0.1.78 `EXACT` build would read
+**422 MiB** here, and that is exactly the margin whose absence turns the elastic KV into an
+expert-arena remap on every growth (§17).
 
 ### 6. Measure your own numbers
 
@@ -547,12 +568,13 @@ Method detail, all tables, the [T0–T4 tuning sweep](benchmarks/results.md#9-tu
 README.md
 .gitignore                        local configs, logs, model artefacts
 config/llama-swap.yaml            gateway: qwen4-gsq-128k (Strata) + qwen4-gsq-1m (llama.cpp)
-config/strata-compact-128k.json   Strata run config: exe → the 0.1.78 build, --kv q4_0, --vision-reserve-mib 380
+config/strata-compact-128k.json   Strata run config: exe → the stock 0.1.77 component, --kv q4_0, --vision-reserve-mib 380
 docker/docker-compose.yml.example four bind mounts, one GPU, loopback port
 benchmarks/results.md             measured tables, rejected arms, tuning sweep
 systemd/qwen4-keepalive.service   oneshot reload of the resident 128k profile
 systemd/qwen4-keepalive.timer     every 5 min + 3 min after boot
 scripts/keepalive.sh              reads /running, re-arms qwen4-gsq-128k only when idle
+scripts/repro_pi_illegal_mem.py   replays Pi-shaped multi-turn agent traffic; Xid + engine-log detectors (§17)
 LICENSE                           MIT
 ```
 
