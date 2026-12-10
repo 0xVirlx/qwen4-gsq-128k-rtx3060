@@ -3,24 +3,29 @@
 **951 tok/s prefill · 4 × 128K concurrent slots · 83.4 % of the expert bytes on the card · a 130,592-token request with 0 OOM · a 108,855-token needle recovered at 935 tok/s · 7/7 streaming tool-calling gates · zero CUDA faults on real agent traffic** — Qwen4-35B-A3B on a single RTX 3060 12 GB with 15 GB of host RAM.
 
 This is the recipe that is actually deployed, not a benchmark prototype: a hybrid `llama-swap`
-gateway in front of two engines. **Strata v0.2.29**, on its stock `strata-q4-lite` **0.1.77**
-component, serves the 4-slot 128K serving profile; **`llama.cpp`** serves the 1M long-context
-fallback. Both run on one consumer card with `q4_0` KV, an `engram-IQ4_NL` per-layer-embedding
-table, and 938 MiB of NVML headroom left under full concurrency.
+gateway in front of two engines. **Strata v0.2.29**, serving the 4-slot 128K profile from a
+**patched `strata-q4-lite`**, and **`llama.cpp`** serving the 1M long-context fallback. Both run on
+one consumer card with `q4_0` KV, an `engram-IQ4_NL` per-layer-embedding table, and 935 MiB of NVML
+headroom left under full concurrency.
 
-**Read §17 of [`benchmarks/results.md`](benchmarks/results.md) before you build anything else.** We
-did rebuild the same source as **0.1.78** with `-DQ4LITE_BW_Q4=ON`, it is +4.5 % prefill and 91.1 %
-of the experts on the card with byte-identical output, and **we pulled it**: on real multi-turn
-agent traffic it dies with
+**The patch is one line and it is in [`patches/q4-kv-elastic-page-align.patch`](patches/q4-kv-elastic-page-align.patch).**
+For two days this recipe shipped the stock **0.1.77** engine because the **0.1.78** `Q4LITE_BW_Q4=ON`
+rebuild — +4.5 % prefill, 91.4 % of the experts on the card, byte-identical output — died on real
+agent traffic with
 
 ```
 forward: logits D2H: an illegal memory access was encountered
 ```
 
-which is a kernel writing past its allocation — the kernel log shows `Xid 31`, `MMU Fault`,
-`FAULT_PDE ACCESS_TYPE_VIRT_WRITE` from `strata-q4-lite`, twice in fourteen minutes, and the card
-stays poisoned until the engine restarts. The stock 0.1.77 engine took the same shape of traffic for
-6.5 h and passed every gate without a single fault. **Stability beats +4.5 % prefill**: the shipped profile is 0.1.77.
+and `Xid 31 / FAULT_PDE ACCESS_TYPE_VIRT_WRITE` in `journalctl -k`. §17 of
+[`benchmarks/results.md`](benchmarks/results.md) recorded that as a negative result: the A/B was
+solid, the mechanism was not, and the fault could not be reproduced on demand. **It is reproduced
+now, and it is not a 0.1.78 problem.** `KvElastic::chunks_for()` maps `ceil(cells * per_cell / 2 MiB)`
+chunks but the q4_0 writer stores whole **4-cell pages**; at `per_cell = 288 B` a chunk holds
+`2097152 / 288 = 7281.77` cells, so crossing **7281 / 14563 / 21845 / 29127 / 36409** cells writes up
+to 432 B past the last mapped chunk. Rounding the cell count up to whole pages fixes it at a cost of
+at most one extra 2 MiB chunk. See §18 for the before/after, the kernel logs and the real `pi`
+session that now crosses 38 k tokens with zero faults.
 
 Every number here was measured on the machine in [Hardware](#hardware): waves 1–4A on 2026-12-09 with
 the stock 0.1.77 engine, the engine A/B on 2026-12-10 (which is also where the fault appeared). Raw
@@ -32,7 +37,7 @@ tables, including the rejected arms: [`benchmarks/results.md`](benchmarks/result
 
 | | |
 |---|---|
-| Serving profile | `qwen4-gsq-128k` — Strata v0.2.29 + the stock `strata-q4-lite` **0.1.77** component (no `STRATA_NV_Q4`), `--parallel 4`, 4 × 131072 ctx, resident (`ttl: 0`) |
+| Serving profile | `qwen4-gsq-128k` — Strata v0.2.29 + the **patched** `strata-q4-lite` (one-line `chunks_for()` page alignment, [§18](benchmarks/results.md), no `STRATA_NV_Q4`), `--parallel 4`, 4 × 131072 ctx, resident (`ttl: 0`) |
 | Long-context fallback | `qwen4-gsq-1m` — `llama.cpp`, 1 × 1048576 ctx, `ttl: 300`, ~52 s to load |
 | Prefill | **951.0 tok/s** at 2k; **955.5 tok/s** at a 15,895-token prompt; 912.8 tok/s at 130,592 tokens |
 | Decode | **61.6 tok/s** single-stream; 36.7 tok/s aggregate at concurrency 4 (TTFT median 11.07 s) |
@@ -42,7 +47,7 @@ tables, including the rejected arms: [`benchmarks/results.md`](benchmarks/result
 | Worst-case VRAM free | **938 MiB** NVML minimum under c=4 and at a 130,592-token request |
 | Long-context recall | needle `ZX-4471-QQ` recovered at 108,855 tokens, 935 tok/s prefill |
 | Tools | 7/7 gates: stream + non-stream tool calls, `tool` role round-trip, code/JSON quality |
-| Stability | zero CUDA faults on multi-turn agent traffic (the 0.1.78 engine faults — §17) |
+| Stability | zero CUDA faults across every elastic-KV boundary and a real 38 k-token `pi` session (patched engine, §18) |
 | Host RAM | 15 GB, 0 B swap |
 
 The whole design comes out of one observation: on a 12 GB card the binding constraint is not
@@ -62,7 +67,7 @@ shared 4k system prompt.
 | Baseline `llama.cpp`, `-ub 128` | `llama.cpp`, `--moe-cache-mib 4400`, `--op-offload` | BF16 n-gram, 38.15 GiB | 284.2 | 42.1 | 32.6 | 332 MiB |
 | Tuned `llama.cpp`, `-ub 512` | same, ubatch raised | BF16 n-gram, 38.15 GiB | 417.5 | 42.7 | 44.4 | 406 MiB |
 | Tuned `llama.cpp` + `engram-IQ4_NL` | same | **`engram-IQ4_NL`, 10.7 GiB** | 440.8 | **56.4** | 46.4 | 418 MiB |
-| **Shipped: Strata v0.2.29, stock 0.1.77** | Strata, `--kv q4_0`, `--vision-reserve-mib 380` | `engram-IQ4_NL` | 957.3 | 62.7 | 36.9 | 938 MiB |
+| **Shipped: Strata v0.2.29, patched q4-lite** | Strata, `--kv q4_0`, `--vision-reserve-mib 380`, `chunks_for()` page alignment (§18) | `engram-IQ4_NL` | 957.3 | 62.7 | 36.9 | 935 MiB |
 | ~~0.1.78 `EXACT`~~ (measured, **pulled**) | Strata 0.1.78, `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`, same flags | `engram-IQ4_NL` | 993.8 | ~60 | 37.2 | 421.7 MiB |
 | ~~0.1.78 `FAST`~~ (measured, **pulled**) | same binary, `STRATA_NV_Q4=1` only | `engram-IQ4_NL` | 1120.0 | 60.7 | **40.8** | 373.7 MiB |
 | 1M fallback: `llama.cpp` | `-ub 16 --no-op-offload --moe-cache-mib 448` | `engram-IQ4_NL` | 53 (4k) | **39.9** | — | 52–56 MiB |
@@ -568,13 +573,15 @@ Method detail, all tables, the [T0–T4 tuning sweep](benchmarks/results.md#9-tu
 README.md
 .gitignore                        local configs, logs, model artefacts
 config/llama-swap.yaml            gateway: qwen4-gsq-128k (Strata) + qwen4-gsq-1m (llama.cpp)
-config/strata-compact-128k.json   Strata run config: exe → the stock 0.1.77 component, --kv q4_0, --vision-reserve-mib 380
+config/strata-compact-128k.json   Strata run config: exe → the patched q4-lite, --kv q4_0, --vision-reserve-mib 380
+patches/q4-kv-elastic-page-align.patch  the one-line elastic-KV fix: map whole 4-cell pages (§18)
 docker/docker-compose.yml.example four bind mounts, one GPU, loopback port
-benchmarks/results.md             measured tables, rejected arms, tuning sweep
+benchmarks/results.md             measured tables, rejected arms, tuning sweep, the KV fix (§18)
 systemd/qwen4-keepalive.service   oneshot reload of the resident 128k profile
 systemd/qwen4-keepalive.timer     every 5 min + 3 min after boot
 scripts/keepalive.sh              reads /running, re-arms qwen4-gsq-128k only when idle
 scripts/repro_pi_illegal_mem.py   replays Pi-shaped multi-turn agent traffic; Xid + engine-log detectors (§17)
+scripts/test_kv_boundaries.py     hits the exact elastic-KV cell boundaries 7281/14563/21845/29127/36409 (§18)
 LICENSE                           MIT
 ```
 

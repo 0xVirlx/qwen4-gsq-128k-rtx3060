@@ -615,3 +615,186 @@ it is restarted.
 If you want the fault for an upstream report: build 0.1.78 as in the README, point `exe` at it, set
 `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`, and drive it with a real agent CLI rather than a
 benchmark.
+
+---
+
+## 18. The §17 fault is a boundary bug in the elastic KV, and the fix is one line
+
+§17 was honest about what it did not have: an A/B that was solid and a mechanism that was not, with
+a reproducer that produced 785 k tokens of Pi-shaped traffic without a single fault. This section
+closes it. The fault is **not** specific to 0.1.78 and it is **not** about running out of VRAM — it
+is an off-by-a-page in `KvElastic::chunks_for()`, and it is reachable on any q4_0 elastic KV build
+as soon as a sequence crosses a 2 MiB chunk boundary.
+
+### The bug
+
+`engine/src/q4lite/q4_kv_elastic.cu`, before the patch:
+
+```cpp
+int64_t chunks_for(int64_t cells, uint64_t gran) const {
+    const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
+    return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
+}
+```
+
+It maps `ceil(cells * per_cell / gran)` 2 MiB VMM chunks. But the q4_0 KV writer does not write one
+cell at a time — it writes whole **4-cell QSA pages**. For Qwen4-35B-A3B on `q4_0`:
+
+```
+per_cell = n_kv_heads(4) * (head_dim(128) / 32) * sizeof(block_q4_0)(18) = 288 B
+2 097 152 B / 288 B = 7 281.77... cells per chunk
+4 * 288 B = 1 152 B per page, which does not divide 2 097 152 B either
+```
+
+So the last page the writer touches ends past `cells * per_cell`, i.e. past the last chunk that
+`chunks_for()` mapped. There is nothing there — the VMM range is reserved but unmapped — and the
+shader write is an unbacked virtual address:
+
+```
+NVRM: Xid (PCI:0000:01:00): 31, pid=..., name=strata-q4-lite, channel 0x00000004,
+  intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_2 faulted @ 0x3_02600000.
+  Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
+```
+
+`FAULT_PDE` (no page-directory entry) + `ACCESS_TYPE_VIRT_WRITE` (a write) + `ENGINE GRAPHICS` (a
+shader, not the copy engine) is exactly a store into unmapped virtual memory. CUDA reports it much
+later, at the first host-synchronising call, which is why the message names `logits D2H`.
+
+This also explains the §17 puzzle of why 785 k tokens of synthetic traffic never faulted while 40 k
+tokens of real traffic did, twice: the fault needs the sequence to land **on** one of five cell
+counts. They are
+
+```
+7 281   14 563   21 845   29 127   36 409
+```
+
+i.e. `k * 7281.77` rounded, only a few hundred cells wide each — a random 40 k-token conversation
+crosses several, a synthetic loop that grows in 2 k steps can step over them.
+
+### The fix
+
+```diff
+         int64_t chunks_for(int64_t cells, uint64_t gran) const {
+-            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
++            const int64_t c0 = std::max<int64_t>(cells, 0);
++            // a q4_0 cell is 288 B and a page is 4 cells: a page does not divide the 2 MiB chunk, so the last
++            // page's rows end past cells*per_cell. Map whole pages, plus one guard page for spec lookahead (#8005, #8666).
++            const uint64_t b = static_cast<uint64_t>(c0 > 0 ? (c0 + 7) / 4 * 4 : 0) * per_cell + extra;
+             return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
+         }
+```
+
+`(c0 + 7) / 4 * 4` rounds the cell count up to a whole 4-cell page. Note what this does to the
+boundary arithmetic: at `cells = 7281` the old code asked for `ceil(7281 * 288 / 2097152) = 1` chunk
+while the writer's last page ended at byte `7284 * 288 = 2 097 792`, 640 B past the 2 097 152 B
+chunk. After the patch the same cell count rounds to 7284 cells, which `ceil`s to **2** chunks, and
+the page is backed. The `+ extra` guard page that the `ix_pooled` pool already relies on stays where
+it was. Cost: at most one extra 2 MiB chunk mapped at the top of the range (worst case a few MiB of
+VRAM that the elastic path would have taken anyway), and no change to any per-cell stride, so output
+is bit-identical.
+
+Full patch, with the upstream framing, is [`patches/q4-kv-elastic-page-align.patch`](../patches/q4-kv-elastic-page-align.patch).
+Upstream context: `Niko1221/Strata` #8005, #8666 (and it closes the draft-lookahead case left open
+by #9174 — the guard page covers the extra page a draft tail can touch).
+
+### Reproducer
+
+`scripts/test_kv_boundaries.py` reaches the dangerous cell counts exactly. The filler is the literal
+`" the"`, which is exactly one token, and the chat template adds a measured constant, so
+`prompt_tokens` lands on the requested number; the tool schema adds ~158 tokens of JSON to the
+prompt, so the harness **calibrates the overhead per payload shape** rather than using a fixed
+constant — otherwise every probe sits 158 tokens off the boundary and silently tests nothing. (Our
+first attempt did exactly that and reported a false clean: all 200, `exact=False`.) Each probe
+asserts `prompt_tokens == target` and records the `journalctl -k` Xid delta around the request.
+
+### Before: the stock 0.1.77 engine faults on the boundary
+
+The unpatched engine, production profile, one request pinned to the boundary:
+
+| Engine | target prompt | Result |
+|---|---|---|
+| stock 0.1.77 | 7 281 | **HTTP 400** `forward: gdn_run(conv): an illegal memory access was encountered`, **Xid+1** |
+| stock 0.1.77 | 21 845 | engine process dies, client gets 503; **Xid 31** at 15:36:09 (`pid=219282`) |
+| stock 0.1.77 | 14 563 | 200, no fault |
+
+The kernel log for the 7 281 request (the boundary immediately before it had already poisoned the
+context, so the fault surfaces at the first synchronising call):
+
+```
+Dec 10 15:34:12 skynet kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=218318, name=strata-q4-lite,
+  channel 0x00000002, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_2
+  faulted @ 0x3_02200000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
+Dec 10 15:36:09 skynet kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=219282, name=strata-q4-lite,
+  channel 0x00000002, intr 00000000. MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_8
+  faulted @ 0x3_02600000. Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
+```
+
+This is the deterministic reproduction §17 could not produce, on the *stock* engine, with no
+`STRATA_NV_Q4` and no EXACT packing — so the fault never had anything to do with the 91 % expert
+packing or the 421 MiB margin. 14 563 staying clean is consistent with the arithmetic rather than an
+exception: its last page ends 128 B short of the chunk edge, so the store lands inside the mapping.
+
+### After: the patched engine, every boundary
+
+Rebuilt from the same source with `-DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH=86 -DQ4LITE_BW_Q4=ON
+-G Ninja`, packaged as `strata-v0.2.29-kvfix` with `libcudart.so.12` beside it and
+`patchelf --set-rpath '$ORIGIN'` (the §17-era package also carries `libcublas*.so.12`). Stock route,
+no `STRATA_NV_Q4`, 4 slots, streaming + tools:
+
+| target | before (stock 0.1.77) | after (patched) |
+|---|---|---|
+| 7 280 / **7 281** / 7 282 | **Xid 31, HTTP 400** | 200, exact, **Xid+0** |
+| 14 562 / 14 563 / 14 564 | 200 (128 B short of the edge) | 200, exact, **Xid+0** |
+| 21 844 / **21 845** / 21 846 | **Xid 31, engine died** | 200, exact, **Xid+0** |
+| 29 126 / 29 127 / 29 128 | poisoned context | 200, exact, **Xid+0** |
+| 36 408 / **36 409** / 36 410 | poisoned context | 200, exact, **Xid+0** |
+
+15/15 probes returned HTTP 200 with `prompt_tokens == target` and **no new Xid 31** (counter stayed
+at 12 for the whole run) and the engine PID never changed.
+
+Beyond the single-shot edges:
+
+| Arm | Result |
+|---|---|
+| Multi-turn growth 18 000 → 21 845 → 25 000 → 30 000 → 36 409 → 38 000, tools, one conversation | **6/6 OK**, 0 Xid, no restart |
+| Concurrency c=4, all four at 21 845 | **4/4 OK** (24.9–87.2 s), 0 Xid, no restart |
+| 130 592-token request | 200, decoded, **0 OOM**, 0 Xid |
+| Real `pi` CLI, one growing session | **6/6 turns OK**, peak **37 949** prompt tokens, 0 Xid, engine PID unchanged |
+
+The `pi` run is the real thing: `pi` 1.8.0 against the production gateway, its own system prompt and
+built-in tools (`read`, `bash`, `edit`, `write`), one session, prompts 17 258 → 20 977 → 24 711 →
+29 742 → 36 055 → 37 949 tokens. It crosses 21 845 and 36 409 with zero faults.
+
+Live state afterwards: `qwen4-gsq-128k` ready on the patched binary, **935 MiB** NVML free under
+load, `journalctl -k` Xid 31 count unchanged.
+
+### EXACT, measured on the same patched binary
+
+Also re-ran the full suite with `STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1` (91.4 % of experts on the
+card, floor 1020 MiB, mixers arena 596.5 MiB) on the *same* patched binary, to check whether the
+fault was really orthogonal to packing:
+
+| EXACT arm | Result |
+|---|---|
+| 15/15 boundaries | 200, exact, **0 Xid** |
+| 130 592-token request | 200, **0 OOM**, 0 Xid |
+| NVML free (idle, loaded) | **419 MiB** |
+
+So the patch fixes EXACT too — the boundary bug was never EXACT's fault. **We still ship the stock
+route.** 419 MiB is 516 MiB less headroom than the 935 MiB stock route, the §16 prefill gain is
++4.5 %, and a serving box should not trade 40 % of its VRAM margin for 4.5 % of prefill. EXACT
+remains one env var away (`STRATA_NV_Q4=1` + `STRATA_NV_Q4_EXACT=1`) for anyone who wants it on a
+card with more room.
+
+### Deployment
+
+Two files and a container restart, reversal identical:
+
+1. build, then `cp strata-q4-lite libcudart.so.12 /opt/llama/strata-v0.2.29-kvfix/` +
+   `patchelf --set-rpath '$ORIGIN'`
+2. `config/strata-compact-128k.json`: `exe` → the patched binary (backup kept beside it)
+3. `docker restart llama-swap`, then `GET /v1/models` reports `loaded`
+
+`llama-swap` stop-starting the engine after three crashes in ten minutes is what to expect while
+bisecting: it also means a boundary sweep must restart the container between probes, or every probe
+after the first three returns an instant 503 that looks like a fault and is not one.

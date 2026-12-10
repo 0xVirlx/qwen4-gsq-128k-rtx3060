@@ -1,0 +1,43 @@
+Subject: [PATCH] q4lite: map whole 4-cell KV pages in the elastic chunks_for()
+
+The elastic KV maps ceil(cells * per_cell / gran) 2 MiB VMM chunks, but the
+q4_0 KV writer stores whole 4-cell QSA pages. For Qwen4-35B-A3B on q4_0,
+
+    per_cell = n_kv_heads(4) * (head_dim(128) / 32) * sizeof(block_q4_0)(18) = 288 B
+    2097152 B / 288 B = 7281.77... cells per chunk
+
+so a 1152 B page (4 * 288) does not divide the 2 MiB chunk either. As soon as
+the sequence crosses a chunk boundary, the writer fills the last page whose
+rows end past cells * per_cell, i.e. past the last mapped chunk. With nothing
+mapped there, the shader write is an unbacked virtual address:
+
+    NVRM: Xid (PCI:0000:01:00): 31, pid=..., name=strata-q4-lite,
+      MMU Fault: ENGINE GRAPHICS GPC1 GPCCLIENT_T1_2 faulted @ 0x3_02600000.
+      Fault is of type FAULT_PDE ACCESS_TYPE_VIRT_WRITE
+
+and the failure surfaces later at the first host-synchronising call as
+
+    forward: logits D2H: an illegal memory access was encountered
+
+The exact dangerous cell counts on this shape are 7281, 14563, 21845, 29127
+and 36409. Rounding the cell count up to a whole 4-cell page, plus one guard
+page for spec lookahead, makes chunks_for() cover every byte the writer
+touches. Cost is at most one extra 2 MiB chunk mapped at the top of the range.
+
+Fixes: #8005
+See also: #8666
+
+--- a/engine/src/q4lite/q4_kv_elastic.cu
++++ b/engine/src/q4lite/q4_kv_elastic.cu
+@@ -22,7 +22,10 @@ struct KvElastic::Impl {
+         uint64_t per_cell = 0, full = 0, extra = 0;
+         int64_t total_chunks = 0, mapped = 0, init_chunks = 0;
+         int64_t chunks_for(int64_t cells, uint64_t gran) const {
+-            const uint64_t b = static_cast<uint64_t>(std::max<int64_t>(cells, 0)) * per_cell + extra;
++            const int64_t c0 = std::max<int64_t>(cells, 0);
++            // a q4_0 cell is 288 B and a page is 4 cells: a page does not divide the 2 MiB chunk, so the last
++            // page's rows end past cells*per_cell. Map whole pages, plus one guard page for spec lookahead (#8005, #8666).
++            const uint64_t b = static_cast<uint64_t>(c0 > 0 ? (c0 + 7) / 4 * 4 : 0) * per_cell + extra;
+             return std::min<int64_t>(total_chunks, static_cast<int64_t>((b + gran - 1) / gran));
+         }
+     };
