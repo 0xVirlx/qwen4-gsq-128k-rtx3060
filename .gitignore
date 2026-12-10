@@ -1,0 +1,26 @@
+# local gateway configs derived from the tracked examples
+llama-swap.local.yaml
+docker/docker-compose.yml
+
+# runtime output
+logs/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+core
+core.*
+
+# model artefacts never live in the repo
+models/
+models-cache/
+*.gguf
+*.gguf_file
+*.strata
+*.safetensors
+
+# editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

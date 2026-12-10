@@ -15,7 +15,9 @@ Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (MoE, 3B active, arch tag `qwen4exp`), PLE/engram 
   prompt, `c4` four requests on that shared prompt, `c1 long` one request with a ~15.9k prompt.
   Each run opens with a warm-up on a **different** corpus, so the expert cache is hot but no
   measured prefix is reused.
-* Serving-contract gates (S2) are pass/fail, not throughput.
+* Two suites. **S1** is the throughput suite — the multislot scenarios above, measured in tok/s.
+  **S2** is the serving-contract gate suite: stream and non-stream tool calls, the `tool` role
+  round-trip, concurrency, code/JSON quality. S2 is pass/fail, not throughput.
 * Where an arm is labelled *rerun* the numbers come from a second pass minutes later, kept because
   the variance is part of the record.
 
@@ -100,7 +102,7 @@ Shipped **without** `--ple-cache-mib`.
 
 ---
 
-## 5. Strata v0.2.29 S1 — 4 slots × 128k
+## 5. Strata v0.2.29 S1 throughput: four 128k slots
 
 A different engine for the same 128k shape: Strata v0.2.29 (`strata-q4-lite` engine 0.1.77) serving
 `Qwen4-35B-A3B-Compact.strata` with `--parallel 4`, reporting 4 slots × 131072.
@@ -121,7 +123,7 @@ Single-stream prefill is in a different class (~935–965 tok/s vs ~440–820), 
 posts 44.9 tok/s aggregate — the S1 `c4` figure is the long-prompt case, not the short-request
 serving case.
 
-## 6. Strata S2 — serving-contract gates, 7/7 PASS
+## 6. Strata S2 serving-contract gates: 7/7 PASS
 
 Cold start before the gate, verdict **PASS**, `failed_gates: []`, `critical_failed: []`, 29.3 s
 total. VRAM at start 358 used / 11929 free / 50 °C; at end 10600 used / **1687 free** / 63 °C.
@@ -134,7 +136,7 @@ total. VRAM at start 358 used / 11929 free / 50 °C; at end 10600 used / **1687 
 | S2.3 multi-turn `tool` role | pass | tool result fed back as role `tool`, model answered the value it read from the tool, 0.69 s |
 | S2.4 concurrency 4 | pass | 4/4 ok, wall 4.22 s, **44.9 tok/s aggregate**, per-call 11.2 / 12.3 / 11.9 / 9.5 tok/s |
 | S2.5 code/JSON quality | pass | valid JSON (`language`, `fn`, `returns`, `examples`), 171 tok in 2.95 s (57.9 tok/s) |
-| S2.6 container compatibility | pass | engine dir `/models-cache/strata-test/engine`, reports `strata-q4-lite 0.1.77`, `OKVER` |
+| S2.6 container compatibility | pass | engine loads from the mounted model directory, reports `strata-q4-lite 0.1.77`, `OKVER` |
 
 The two gates worth calling out: tool-call *streaming* reassembles correctly (one id chunk plus
 seven argument chunks into one well-formed `tool_calls` delta sequence), and the OpenAI `tool` role
@@ -147,10 +149,9 @@ Successive single-stream requests after a fresh engine start:
 
 **49.9 → 57.8 → 63.1 → 68.5 tok/s**
 
-The profile climbs to its plateau within about four requests and never shows a cold-start penalty
-(no sub-30 tok/s first token). An archived cold-start log corroborates it — the first three
-completed requests after `ready:` came in at 62.2, 62.9 and 65.1 tok/s — and an independent
-round-trip script measured 65.6 and 68.3 tok/s warm, 63.2 and 66.0 tok/s after a 1M round trip.
+The profile climbs to its plateau within about four requests and never shows a cold-start penalty:
+the first token of a fresh engine already decodes at ~50 tok/s, not sub-30. An independent
+round-trip script measured 65.6 and 68.3 tok/s warm, and 63.2 and 66.0 tok/s after a 1M round trip.
 
 ## 8. Swap cost, 128k ↔ 1M, through the gateway
 
@@ -171,12 +172,13 @@ why it is `ttl: 300` rather than resident: a long-context fallback, not a servin
 
 ---
 
-## 9. Tuning sweep T0–T4: 71.6 % → 83.6 % of the expert bytes on the card
+## 9. Tuning sweep T0–T4
 
-The question was how much of the model's expert bytes could be moved onto the card before something
-broke. Method: `llama-swap` stopped for every arm and the engine started directly on the host, so
-no proxy shares the GPU; NVML sampled every 50 ms, minimum per scenario; same three prompts as
-above (`c1` 2000 tok, `shared_system` 4000 tok, `c1 long` 15895 tok).
+71.6 % → 83.6 % of the expert bytes on the card. The question was how much of the model's expert
+bytes could be moved onto the card before something broke. Method: `llama-swap` stopped for every
+arm and the engine started directly on the host, so no proxy shares the GPU; NVML sampled every
+50 ms, minimum per scenario; same three prompts as above (`c1` 2000 tok, `shared_system` 4000 tok,
+`c1 long` 15895 tok).
 
 The lever that matters is `--vision-reserve-mib`, not the ones that sound like they should matter.
 The expert floor is `640 + reserve`, so the flag really means "how many MiB do I keep free of
@@ -195,7 +197,7 @@ experts". `--vram-reserve-mib`, `--vram-budget`, `--vram-cap-mib`, `--expert-fra
 | **FINAL** | `q4_0` KV, reserve 380 | **1020** | **0.70 GiB** | **83.6 %** (3511/4095) | **957.3 / 62.7** | **36.9 tok/s** | **952.4 / 61.4** | **938** |
 | T4 | `--max-ctx 1048576`, `--parallel 1` | 1020 | 5.62 GiB (virtual) | 7618 ids in VRAM, 6.24 GiB | 810–859 / 52.6–57.8 | — | see §10 | 928 |
 
-T0 is the pre-tuning production arm and its `c1` numbers are missing/cold (the warm re-run T0r
+T0 is the pre-tuning arm and its `c1` numbers are missing/cold (the warm re-run T0r
 gives 914.9 prefill / 62.2 decode); the `c4` aggregate is the honest comparison there.
 
 **71.6 → 83.6 % of the expert bytes on the card** — 6186 → 7022 MiB of experts, about 0.8 GiB moved
@@ -206,9 +208,9 @@ tokens. T3a is slightly leaner (84.6 %, 858 MiB); **FINAL** keeps 380 MiB of res
 request still fits — the 62 MiB trade that turns a benchmark winner into a serving profile.
 
 One number to be careful with: the FINAL arm's own engine line reports **83.4 %**
-(7022 of 8189 MiB, 8561 expert ids in VRAM); the live value recorded at cutover was **83.6 %**.
-Both are the same configuration measured minutes apart — the difference is startup-time placement,
-not a different flag set.
+(7022 of 8189 MiB, 8561 expert ids in VRAM); the value sampled from the running profile was
+**83.6 %**. Both are the same configuration measured minutes apart — the difference is startup-time
+placement, not a different flag set.
 
 ## 10. MTP is rejected on evidence, not on principle
 
@@ -222,11 +224,11 @@ the non-MTP arm. Removed.
 
 ---
 
-## 11. 1M from Strata (T4): not a configuration limit
+## 11. 1M from Strata (T4)
 
-The 58k ceiling seen in earlier passes was an artifact of the 4-slot mixers arena (1236.5 MiB) plus
-the 1137 MiB vision reserve. With `--parallel 1 --vision-reserve-mib 380` the same engine reports
-`max_context 1048576` with a 5.62 GiB **virtual** KV reservation (`kv: 0.08 of 5.62 GiB mapped
+The apparent ~58k context ceiling comes from the 4-slot mixers arena (1236.5 MiB) plus the 1137 MiB
+vision reserve, not from the engine. With `--parallel 1 --vision-reserve-mib 380` the same engine
+reports `max_context 1048576` with a 5.62 GiB **virtual** KV reservation (`kv: 0.08 of 5.62 GiB mapped
 under 20 pools`, grows with the context) and 7618 experts on the card.
 
 | Target | Actual prompt | TTFT | Prefill | Decode | NVML free |
@@ -263,7 +265,7 @@ Through the gateway, 6 samples (the first is the post-swap cold outlier): greedy
 | Needle at **108,855 tokens**, `q4_0` KV | recovered **`ZX-4471-QQ`**, `answer_ok: true`, TTFT 117.7 s, prefill 924.7 tok/s, decode 56.3 tok/s |
 | 4-slot profile at **130,592 tokens** | completed, **0 OOM**, NVML free flat at **937.7 MiB** — the elastic KV consumed 20 expert chunks instead of failing |
 | S2 serving contract re-run on FINAL (7 gates) | **PASS**, `failed_gates: []`: tool call stream + non-stream, `tool` role round-trip, c=4, code/JSON quality, container compat. VRAM 1013 free at start → 935 free at end, 54 → 63 °C |
-| End-to-end through the HTTPS gateway (`qwen4-gsq-128k`, stream, `tools: [read_file]`) | HTTP 200, 42 SSE chunks, **TTFT 0.339 s**, `finish_reason: tool_calls`, 1 call `read_file(/etc/hostname)`, 1.24 s total |
+| End-to-end through llama-swap behind a TLS reverse proxy (`qwen4-gsq-128k`, stream, `tools: [read_file]`) | HTTP 200, 42 SSE chunks, **TTFT 0.339 s**, `finish_reason: tool_calls`, 1 call `read_file(/etc/hostname)`, 1.24 s total |
 
 The 130k figure is the one that matters for the shipped profile: a maximum-length request on the
 4-slot configuration finishes with the same 938 MiB of headroom it has at idle, because the elastic
@@ -274,16 +276,16 @@ KV allocation borrows expert chunks rather than aborting.
 | Profile | Engine | Context | Slots | Resident | Decode |
 |---|---|---|---|---|---|
 | `qwen4-gsq-128k` | Strata v0.2.29 (`strata-q4-lite` 0.1.77) | 4 × 131072 | 4 | yes (`ttl: 0`, preloaded) | 61.6–68.5 tok/s single, 36.9 aggregate @ c4 / 44.9 on short requests |
-| `qwen4-gsq-1m` | `llama.cpp` fork `llama-cpp-qwen4-opt-sm86-znver4` | 1048576 | 1 | no (`ttl: 300`) | 6–13 tok/s cold, 34.9–39.9 warm, ~52 s to load |
+| `qwen4-gsq-1m` | `llama.cpp` build `llama-cpp-qwen4-opt-sm86-znver4` | 1048576 | 1 | no (`ttl: 300`) | 6–13 tok/s cold, 34.9–39.9 warm, ~52 s to load |
 
-Production changes at cutover:
+Shipped configuration:
 
 | Thing | Value |
 |---|---|
 | `compact-128k.container.json` | `--kv q4_0`, `--vision-reserve-mib 380`, everything else unchanged — mirrored as [`config/strata-compact-128k.json`](../config/strata-compact-128k.json) |
-| `llama-swap.yaml` | `cmd` unchanged, wave-4 comments added — [`config/llama-swap.yaml`](../config/llama-swap.yaml) |
-| Live 128k profile | ready, 4 slots × 131072, `ttl: 0`, engine floor 1020 MiB, **83.6 %** experts, 937.7 MiB free at c=4, 36.8 tok/s aggregate |
-| `qwen4-keepalive.timer` | user unit, `OnCalendar=*:0/5` + `OnBootSec=3min`, linger enabled; the script reads `/running` and reloads 128k with a 1-token request **only when nothing is loaded**. Both states verified: `ok: 1 model(s) already loaded` and `reloaded qwen4-gsq-128k: http 200` (20 s) |
+| `llama-swap.yaml` | `cmd` unchanged, comments expanded to document the measured profile — [`config/llama-swap.yaml`](../config/llama-swap.yaml) |
+| 128k profile as served | 4 slots × 131072, `ttl: 0`, engine floor 1020 MiB, **83.6 %** experts, 937.7 MiB free at c=4, 36.8 tok/s aggregate |
+| `qwen4-keepalive.timer` | user unit, `OnCalendar=*:0/5` + `OnBootSec=3min`, linger enabled; the script reads `/running` and reloads 128k with a 1-token request **only when nothing is loaded**. Both branches occur in normal operation: `ok: model(s) already loaded` and `reloaded qwen4-gsq-128k: http 200` (20 s) |
 | `qwen4-gsq-1m` | unchanged: `llama.cpp` + `engram-IQ4_NL`, `ttl: 300` |
 
 ## 14. What was retired
@@ -315,5 +317,7 @@ systemctl --user stop llama-swap            # or `docker stop llama-swap`
 nvidia-smi --query-gpu=memory.used,memory.free --format=csv -lms 50
 ```
 
-Do not trust these tok/s on your card. Re-run, then lower `--vision-reserve-mib` in 128 MiB steps
-while `nvidia-smi` still reports ≥ 900 MiB free under a 130k-token request.
+Do not trust these tok/s on your card. Re-run them, then re-tune `--vision-reserve-mib`: start at
+`380`, adjust in steps of `128` MiB, and stop while `nvidia-smi` still reports **≥ 900 MiB free under
+a 130k-token request** for the 128K full-context profile. Lower costs residency, higher costs
+experts; 900 MiB is the floor that survived the 130,592-token request in §12.

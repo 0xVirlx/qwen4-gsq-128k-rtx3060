@@ -1,13 +1,16 @@
 [Unit]
 Description=Re-arm the resident qwen4-gsq-128k profile in llama-swap when it has been evicted
 Documentation=https://github.com/0xVirlx/qwen4-gsq-128k-rtx3060
-After=llama-swap.service
+# No After= here on purpose: a --user unit cannot be ordered against a system unit, and the script
+# already tolerates a gateway that is not up yet (it logs "gateway unreachable" and exits 0).
 
 [Service]
 Type=oneshot
 Environment=LLAMA_SWAP_URL=http://127.0.0.1:8080
 Environment=QWEN4_PROFILE=qwen4-gsq-128k
 Environment=QWEN4_TIMEOUT=180
+# If keepalive.sh is installed somewhere else, point this at the real path
+# (e.g. %h/.local/bin/qwen4-keepalive.sh) or override it in a drop-in.
 ExecStart=/usr/local/bin/qwen4-keepalive.sh
 Nice=10
 IOSchedulingClass=idle

@@ -1,4 +1,4 @@
-# llama-swap configuration — verified in production on 2026-12-09.
+# llama-swap configuration — the deployed one; every figure was measured on 2026-12-09.
 #
 # Two profiles, one card:
 #
@@ -8,7 +8,7 @@
 #                    ~36.9 tok/s aggregate at concurrency 4, 938 MiB NVML free under load.
 #                    See benchmarks/results.md sections 7 and 11.
 #
-#   qwen4-gsq-1m     1 slot x 1048576 ctx, served by the llama.cpp qwen4exp fork,
+#   qwen4-gsq-1m     1 slot x 1048576 ctx, served by llama.cpp with the qwen4exp extensions,
 #                    -ub 16 --no-op-offload --moe-cache-mib 448, loads in ~52 s.
 #                    This is a long-context fallback, not a serving profile.
 #
@@ -19,13 +19,16 @@
 # ---------------------------------------------------------------------------------
 # Paths: container view vs. host view
 # ---------------------------------------------------------------------------------
-# llama-swap runs in the `llama-swap` container (image `llama-swap-cuda124`) and every path below
-# is the path *inside* that container. Reference bind mounts:
+# llama-swap runs in the `llama-swap` container and every path below is the path *inside* that
+# container. Reference bind mounts (the same four are in docker/docker-compose.yml.example):
 #
-#   host /srv/llm/llama-swap-config -> /config
-#   host /srv/llm/logs              -> /logs
-#   host /srv/llm/bin               -> /opt/llama
-#   host /models-cache              -> /models-cache
+#   host /srv/llm/llama-swap-config -> /config          this file + the Strata run config
+#   host /srv/llm/logs              -> /logs            optional SQLite metrics store
+#   host /srv/llm/bin               -> /opt/llama       Strata runtime + llama.cpp build
+#   host /models-cache              -> /models-cache    weights + PLE tables, local SSD only
+#
+# Bare metal: replace the container paths below with the same four host paths, or keep the
+# container layout and run llama-swap on the host with those directories created.
 #
 # `/models-cache` is the **local SSD**, never a network mount. Model weights and the PLE/engram
 # table must stay local: the PLE table is faulted in fine-grained random accesses during decode,
@@ -40,14 +43,21 @@
 # same flags but do not use the tuned kernels, so pointing LD_LIBRARY_PATH at the wrong one is a
 # silent-no-op failure mode.
 
-listen: :8080
+# The listen address is passed on the command line, not here:
+#
+#   llama-swap --config ./llama-swap.yaml --listen 127.0.0.1:8080
+#
+# The built-in default is `0.0.0.0:8080`, i.e. every interface. Bind loopback explicitly unless
+# you mean to expose the gateway, and read the security note in the README before you do.
 healthCheckTimeout: 600
 logLevel: info
 logToStdout: proxy,http
 
-# Metrics DB (optional; inside the container, so it lands in the host logs mount)
-store:
-  path: /logs/llama-swap-metrics.sqlite
+# Optional SQLite metrics store; uncomment after creating /logs or set a writable local path.
+# The shipped container mounts the host logs directory at /logs; on bare metal point this at a
+# path your user can write, or leave it commented and lose the activity log.
+# store:
+#   path: /logs/llama-swap-metrics.sqlite
 
 # One GPU, 12288 MiB total. The pool is what the capacity router may hand out; the two profiles
 # are mutually exclusive in practice (128k uses ~10.6 GB, 1M uses ~12.2 GB).

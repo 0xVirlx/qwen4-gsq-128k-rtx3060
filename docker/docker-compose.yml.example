@@ -1,0 +1,47 @@
+# llama-swap in Docker — copy to docker/docker-compose.yml and edit the four host paths.
+#
+# Every path in config/llama-swap.yaml is a path *inside* this container. llama-swap starts the
+# Strata runtime and the llama.cpp server as child processes of itself, so all three run in this
+# one container and all three see these mounts. Nothing here needs a second container.
+#
+#   host /srv/llm/llama-swap-config -> /config          llama-swap.yaml + the Strata run config
+#   host /srv/llm/bin               -> /opt/llama       Strata runtime + llama.cpp build
+#   host /srv/llm/logs              -> /logs            optional SQLite metrics store
+#   host /models-cache              -> /models-cache    weights + PLE tables, local SSD only
+#
+# The image must carry the CUDA runtime the engines were built against (12.4 here) and the two
+# engine trees under /opt/llama. A stock llama-swap image will not run the Strata runtime.
+
+services:
+  llama-swap:
+    image: llama-swap-cuda124          # or your own build of llama-swap on a CUDA runtime base
+    container_name: llama-swap
+    restart: unless-stopped
+    ports:
+      # loopback only: the gateway has no auth unless you set `apiKeys` in the config
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - /srv/llm/llama-swap-config:/config:ro
+      - /srv/llm/bin:/opt/llama:ro
+      - /srv/llm/logs:/logs
+      - /models-cache:/models-cache:ro
+    environment:
+      # the engines allocate on the card directly; no GPU visibility filtering beyond the device
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    command:
+      - llama-swap
+      - --config
+      - /config/llama-swap.yaml
+      - --listen
+      - 127.0.0.1:8080
+    ulimits:
+      # a crash in a 12 GB engine dumps a multi-GB core; keep cores off on the serving box
+      core: 0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
